@@ -87,7 +87,22 @@ bool Window::pc_setup(int C) {
     b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 32; b.dn3[3] = 2;
     if (const char* e = std::getenv("STRATA_PROMPT_GU")) std::sscanf(e, "%d,%d,%d,%d", &b.gu3[0], &b.gu3[1], &b.gu3[2], &b.gu3[3]);
     if (const char* e = std::getenv("STRATA_PROMPT_DN")) std::sscanf(e, "%d,%d,%d,%d", &b.dn3[0], &b.dn3[1], &b.dn3[2], &b.dn3[3]);
-    if (!b.v3e) { b.gu3[0] = b.dn3[0] = PC_TM; }
+    if (!b.v3e) {   // STRATA_PROMPT_TM (test tooling, the v2 kernels): the plan's tile height, for the STRATA_PROMPT_GU2 / _DN2 tiles below
+        b.gu3[0] = b.dn3[0] = PC_TM;
+        // an M1 (Apple7) whose experts are all i-quants: TM 32 with the gate/up tile 32,32,32,2 and the down 32,32,32,2
+        // (moe_mm_parity --bench --v2, T 4096 / 512 experts = 64 rows an expert as a 2048-row chunk of 256 experts: IQ3_S gate/up
+        // 152 -> 90 ms a layer, down 50 -> 36; IQ2_S 144 -> 106, IQ3_XXS 110 -> 85, IQ2_XS 105 -> 88, IQ1_M 123 -> 89).
+        // STRATA_PROMPT_M1_TILES=0: the tiles of gu2_tile / dn2_tile.
+        auto iq = [](int t) { return t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M; };
+        bool all_iq = g_apple7 && !(std::getenv("STRATA_PROMPT_M1_TILES") && std::string(std::getenv("STRATA_PROMPT_M1_TILES")) == "0");
+        for (int l = 0; l < G_NL && all_iq; ++l) {
+            const std::string bl = "blk." + std::to_string(l) + ".";
+            all_iq = iq(T(bl + "ffn_gate_exps.weight").type) && iq(T(bl + "ffn_up_exps.weight").type) && iq(T(bl + "ffn_down_exps.weight").type) &&
+                     T(bl + "ffn_down_exps.weight").type != ref::IQ1_M;
+        }
+        if (all_iq) { b.m1t = true; b.gu3[0] = b.dn3[0] = 32; }
+        if (const char* e = std::getenv("STRATA_PROMPT_TM")) b.gu3[0] = b.dn3[0] = std::atoi(e);
+    }
     b.tm = b.gu3[0];
     if (b.v3e) {   // STRATA_PROMPT_V6=MS (default 4, 0 = off): ragged tiles, groups of MS (2..4) 16-row subtiles of one expert share the weight decode
         // the ragged-tile kernels exist for these expert types only (every layer's must be one of them)
@@ -655,7 +670,21 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         } else {
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
-        const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
+        MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
+        // STRATA_PROMPT_GU2[_<type>] / STRATA_PROMPT_DN2[_<type>] = TN,TK,SG (test tooling, the v2 kernels; TM is the plan's, b.tm)
+        int gu2sg = 2, dn2sg = 2;
+        std::string gu2s, dn2s;
+        auto tile_env = [&](const char* base, int ty, MoeTile& t, int& sg, std::string& keep) {
+            const char* e = std::getenv((std::string(base) + "_" + std::to_string(ty)).c_str());
+            if (!(e && *e)) e = std::getenv(base);
+            int tn, tk, g;
+            if (e && std::sscanf(e, "%d,%d,%d", &tn, &tk, &g) == 3) {
+                keep = "_" + std::to_string(b.tm) + "_" + std::to_string(tn) + "_" + std::to_string(tk) + "_" + std::to_string(g);
+                t.name = keep.c_str(); t.tn = tn; sg = g;
+            }
+        };
+        if (b.m1t) { gu2 = {"_32_32_32_2", 32}; dn2 = {"_32_32_32_2", 32}; }
+        if (!b.v3e) { tile_env("STRATA_PROMPT_GU2", eg.type, gu2, gu2sg, gu2s); tile_env("STRATA_PROMPT_DN2", ed.type, dn2, dn2sg, dn2s); }
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
                         (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
                         (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
@@ -693,7 +722,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 32 * gu2sg;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -708,7 +737,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v3e ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = b.v3e ? 32 * b.dn3[3] : 32 * dn2sg;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);

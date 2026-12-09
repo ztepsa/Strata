@@ -16,7 +16,9 @@
 #include <vector>
 
 namespace {
-constexpr int N = 2560, HC = 4, LR = 320, NIN = HC * N, NR = LR + HC, MAXT = 8;
+// GR_N / GR_LR: another model's hyper-connection shape (Qwen4-35B-A3B: 2048 / 256; the kernels take n_embd <= 2560, hc_lr <= 320)
+int genv(const char* k, int d) { const char* e = std::getenv(k); return e ? std::atoi(e) : d; }
+const int N = genv("GR_N", 2560), HC = 4, LR = genv("GR_LR", 320), NIN = HC * N, NR = LR + HC, MAXT = 8;
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
 struct GrArgs3 { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; uint32_t rb_down, rb_up, comb, topk; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
@@ -83,7 +85,7 @@ int main(int argc, char** argv) {
                                   pu = cx.pipeline(lib, "gr_up3_" + std::to_string(F), mtl::Constants().i(1, nt));
                     for (int apply = 0; apply < 2; ++apply) {
                         if (bench && !apply) continue;
-                        GrArgs3 a{N, HC, LR, MAXT, (uint32_t)apply, 1e-6f, (uint32_t)(q8 ? NIN / 32 * 34 : NIN * 2),
+                        GrArgs3 a{(uint32_t)N, HC, (uint32_t)LR, MAXT, (uint32_t)apply, 1e-6f, (uint32_t)(q8 ? NIN / 32 * 34 : NIN * 2),
                                   (uint32_t)(q8 ? LR / 32 * 34 : LR * 2)};
                         auto enc = [&](int s, std::vector<mtl::Dispatch>& ds) {
                             const size_t o = (size_t)s * set;
@@ -212,7 +214,7 @@ int main(int argc, char** argv) {
     if (bench) {
         mtl::Pipeline pn = cx.pipeline(lib, "gr_norm"), pd = cx.pipeline(lib, "gr_down_8_8", mtl::Constants().i(1, 1)),
                       pu = cx.pipeline(lib, "gr_up", mtl::Constants().i(1, 1));
-        GrArgs a{N, HC, LR, 1, 1, 1e-6f};
+        GrArgs a{(uint32_t)N, HC, (uint32_t)LR, 1, 1, 1e-6f};
         std::vector<mtl::Dispatch> ds;
         for (int k = 0; k < 96; ++k) {
             const size_t o = (size_t)(k % SETS) * set;

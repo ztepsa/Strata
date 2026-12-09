@@ -284,6 +284,66 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     template [[host_name("gr_down_q8_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_Q8_0, T_Q8_0>) gr_down_f<S, K, T_Q8_0, T_Q8_0>; \
     template [[host_name("gr_down_q8f_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_Q8_0, T_F32>) gr_down_f<S, K, T_Q8_0, T_F32>;
 GRD(8, 8) GRD(8, 4) GRD(4, 4) GRD(4, 2) GRD(16, 16) GRD(16, 8)
+
+// gr_downr: gr_down_f<8, 8> for F = FI (the Q8_0 copies) with R rows a threadgroup sharing each lane's xn loads.  gr_down_f reads
+// a unit of xn per row and token: on Qwen4-35B-A3B (8192 x 260 rows, 2 tokens) ~17 MB from the caches against 2.26 MB of
+// weights, and the M1 Pro's read ran at ~60 GB/s.  The 8 simdgroups split K as gr_down_f<8, 8>; the lane, unit and reduction
+// orders are its own, so every bit is the same.
+template <int R, int F>
+kernel void gr_downr(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                     device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
+                     device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int KS = 8, UNIT = fmt<F>::UNIT;
+    threadgroup float red[KS * R * 8];
+    threadgroup uint notab[1];
+    const int ks = sg;
+    const int nrows = int(a.hc_lr + a.hc);
+    const int nin = int(a.hc * a.n_embd);
+    const uint rb = uint(nin / fmt<F>::QK * fmt<F>::BB);
+    device const uchar* w[R];
+    for (int r = 0; r < R; ++r) {
+        const int rr = min(int(tg.x) * R + r, nrows - 1);
+        w[r] = rr < int(a.hc_lr) ? w_down + ulong(rr) * rb : w_inject + ulong(rr - int(a.hc_lr)) * rb;
+    }
+    float acc[R][8];
+    for (int r = 0; r < R; ++r)
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    const int U = nin / UNIT, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+    for (int u = u0 + lane; u < u1; u += 32) {
+        float q[R][UNIT];
+        float4 sc[R];
+        for (int r = 0; r < R; ++r) Dec<F>::run(w[r], u, q[r], sc[r], notab);
+        for (int t = 0; t < GR_NTOK; ++t) {
+            float xs[UNIT];
+            for (int k = 0; k < UNIT; k += 16) load16(xn + t * nin + UNIT * u + k, xs + k);
+            for (int r = 0; r < R; ++r) {
+                float xsum[2] = {0.0f, 0.0f};
+                acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        for (int t = 0; t < GR_NTOK; ++t) {
+            const float v = simd_sum(acc[r][t]);
+            if (lane == 0) red[(ks * R + r) * 8 + t] = v;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int r = lane / 8, t = lane % 8, row = int(tg.x) * R + r;
+    if (ks == 0 && r < R && t < GR_NTOK && row < nrows) {
+        float v = 0.0f;
+        for (int k = 0; k < KS; ++k) v += red[(k * R + r) * 8 + t];
+        if (row < int(a.hc_lr)) {
+            const float z = v / float(a.hc);
+            lo[t * int(a.hc_lr) + row] = z / (1.0f + exp(-z));
+        } else {
+            inject[t * int(a.hc) + row - int(a.hc_lr)] = v;
+        }
+    }
+}
+#define GRDR(R) template [[host_name("gr_downr_q8_" #R)]] kernel decltype(gr_downr<R, T_Q8_0>) gr_downr<R, T_Q8_0>;
+GRDR(1) GRDR(2) GRDR(3) GRDR(4)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;
 // the prefetching variants (the engine's default; STRATA_METAL_HCLD=0 keeps the originals above)

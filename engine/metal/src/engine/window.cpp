@@ -246,6 +246,7 @@ struct PromptBufs {
     bool k4 = false;
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
+    bool m1t = false;            // an M1 (Apple7) with i-quant experts: the v2 expert tiles TM 32, gate/up 32,32,32,2, down 32,32,32,2
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
@@ -1218,6 +1219,18 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
         }
     }
     const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
+    static const bool m1_tiles = std::getenv("STRATA_METAL_M1_GEMV") && std::string(std::getenv("STRATA_METAL_M1_GEMV")) == "1";   // opt-in: no gain in a whole window (wbench: 31.95 against 32.00 ms GPU, twice)
+    if (k16 >= 0 && g_apple7 && m1_tiles) {
+        // the M1's fp16 tiles (STRATA_METAL_KPROF=2 screen of a 2-token window, M1 Pro, Qwen4-35B-A3B GSQ-RCO: 31.9 -> ~30.4 ms):
+        // IQ4_XS 4 lanes a row, 2 rows a lane at n_in 2048 (attn_qkv 0.97 -> 0.65 ms, attn_q, attn_gate), 1 row at 4096 (ssm_out);
+        // Q8_0 8 lanes, 4 at n_in <= 1024 (the shared expert's gate/up 0.46 -> 0.41, down 0.44 -> 0.37); the K-quants 8 lanes
+        // (the Q6_K head 2.65 -> 2.52, the Q5_K attn_qkv 1.44 -> 1.34).  Kept only where gemv.metal has the tile.
+        int c[4] = {0, 0, 0, 0};
+        if (ty == ref::IQ4_XS) { c[0] = 4; c[1] = n_in <= 2048 ? 2 : 1; c[2] = 4; c[3] = 1; }
+        else if (ty == ref::Q8_0) { c[0] = n_in <= 1024 ? 4 : 8; c[1] = 1; c[2] = 4; c[3] = 1; }
+        else if (ty == ref::Q4_K || ty == ref::Q5_K || ty == ref::Q6_K) { c[0] = 8; c[1] = 1; c[2] = 4; c[3] = 1; }
+        if (c[0] && gemv16_tile(c[0], c[1], c[2], c[3])) { L = c[0]; Rr = c[1]; S = c[2]; K = c[3]; }
+    }
     if (k16 >= 0) {   // STRATA_METAL_GEMV_TILE_<type>=L,R,S,K or STRATA_METAL_GEMV_TILE=L,R,S,K (A/B, tile screens): the fp16 dense GEMV's tile,
                       // taken only when gemv.metal instantiates it (GV16_SET); the lane sums' order follows the tile
         const char* e = std::getenv(("STRATA_METAL_GEMV_TILE_" + std::to_string(ty)).c_str());
@@ -1300,10 +1313,15 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
     const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
                         : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
-    d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
+    // gr_downr (Q8_0 down and inject): R rows a threadgroup share the xn loads, the same bits as gr_down_q8_8_8.
+    // STRATA_METAL_GRDR=R (1..4; 0: gr_down_q8_8_8)
+    static const int grdr = [] { const char* e = std::getenv("STRATA_METAL_GRDR"); return e ? std::atoi(e) : 0; }();
+    const bool rr = q8 && !injf && !hcld && grdr >= 1 && grdr <= 4;
+    const std::string dns = rr ? "gr_downr_q8_" + std::to_string(grdr) : std::string(dn);
+    d2.p = P(lib_, dns, mtl::Constants().i(1, ntok), dns + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
+    d2.grid[0] = rr ? (LR + HC + grdr - 1) / grdr : LR + HC;
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;
