@@ -603,6 +603,14 @@ GU16(T_Q2_0, 32, 1, 8) GU16(T_Q2_0, 16, 1, 4) GU16(T_Q2_0, 16, 2, 4) GU16(T_Q2_0
 DN16(T_Q2_0R, 8, 1, 4) DN16(T_Q2_0R, 8, 2, 4) DN16(T_Q2_0R, 8, 4, 4) DN16(T_Q2_0R, 4, 1, 4) DN16(T_Q2_0R, 4, 2, 4)
 DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0R, 16, 1, 4) DN16(T_Q2_0R, 16, 2, 4)
 DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
+// the i-quant experts on the fp16 path (an M1's GSQ-RCO / UD-IQ layers: units.metal's Dec16 / X16 of IQ3_S and IQ3_XXS; the raw half
+// plane, x16_kind 0); the same tile shapes as Q2_0's so a tile screen finds every one
+#define GU16_SET(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 32, 4, 4) GU16(F, 32, 2, 2) GU16(F, 32, 2, 8) GU16(F, 32, 1, 8) \
+                    GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2)
+#define DN16_SET(F) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 8, 4, 4) DN16(F, 4, 1, 4) DN16(F, 4, 2, 4) DN16(F, 4, 4, 4) \
+                    DN16(F, 8, 1, 8) DN16(F, 8, 2, 8) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4) DN16(F, 32, 1, 4) DN16(F, 2, 2, 4)
+GU16_SET(T_IQ3_S) GU16_SET(T_IQ3_XXS)
+DN16_SET(T_IQ3_S) DN16_SET(T_IQ3_XXS)
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)

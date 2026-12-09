@@ -47,7 +47,11 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
+    // The 12 GiB were sized while a resident window still kept the host code's device weight copies; it gives them back now
+    // (window.cpp: resident_purge), so 8 GiB beside the model are enough (M1 Pro 32 GB, GSQ-RCO 15.1 GB resident at 64K:
+    // 7.1 GiB free at its lowest, no swap).  STRATA_METAL_KEEP_HOST_WEIGHTS=1 keeps the copies and the old 12 GiB.
+    const bool keep = std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1";
+    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, (keep ? 12.0 : 8.0) * (1ull << 30));
 }
 
 ExpertStream::~ExpertStream() {
