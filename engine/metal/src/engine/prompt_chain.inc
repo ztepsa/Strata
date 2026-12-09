@@ -363,11 +363,30 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         ds.push_back(std::move(d));
     };
     auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K) {
-        int tm = 64, tn = Nn <= 64 ? 32 : 64;
+        int tm = 64, tn = Nn <= 64 ? 32 : 64, sgn = 4;
         gemm_tile(cx_->device_name(), Nn, K, tm, tn);
-        const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_4";
+        // STRATA_METAL_GEMM_T = N:K:TM:TN:SG,... (test tooling): the dense GEMM tile of the shapes named (instantiated tiles only:
+        // dense_mm.metal's gemm_f16_TM_TN_SG)
+        static const std::vector<std::array<int, 5>> gt = [] {
+            std::vector<std::array<int, 5>> v;
+            if (const char* e = std::getenv("STRATA_METAL_GEMM_T")) {
+                std::string s(e);
+                size_t i = 0;
+                while (i < s.size()) {
+                    std::array<int, 5> r{};
+                    if (std::sscanf(s.c_str() + i, "%d:%d:%d:%d:%d", &r[0], &r[1], &r[2], &r[3], &r[4]) == 5) v.push_back(r);
+                    const size_t c = s.find(',', i);
+                    if (c == std::string::npos) break;
+                    i = c + 1;
+                }
+            }
+            return v;
+        }();
+        for (const auto& r : gt)
+            if (r[0] == Nn && r[1] == K) { tm = r[2]; tn = r[3]; sgn = r[4]; }
+        const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_" + std::to_string(sgn);
         PcGemmArgs g{M, Nn, K, 0};
-        D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, 128);
+        D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, 32 * sgn);
     };
     auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0) {
         const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
@@ -519,7 +538,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, G_QKV, 32, nT);
             } else {
-                D(P_(b.lqsa, "qsa_attn"), {mtl::Arg::B(b.qcur), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
+                // an M1: qsa_attn_l (4 threads a cell in the scores, the weights 4 cells at a time in the V sum; qsa_prompt_parity
+                // QSA_ALT=qsa_attn_l PASS, T 2048: 45.7 -> 26.6 ms a layer at pos0 0, 92.3 -> 54.1 at 30000).  STRATA_PROMPT_QSA_L=0: qsa_attn
+                static const bool qsa_l = g_apple7 && !(std::getenv("STRATA_PROMPT_QSA_L") && std::string(std::getenv("STRATA_PROMPT_QSA_L")) == "0");
+                D(P_(b.lqsa, qsa_l ? "qsa_attn_l" : "qsa_attn"), {mtl::Arg::B(b.qcur), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                                           mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids),
                                           mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, G_QKV, 256, nT);

@@ -406,6 +406,106 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     }
 }
 
+// qsa_attn with the scores 4 threads a cell (an M1: qsa_attn's 12 / 8 simd_sums a cell and head bound its score phase).  Thread
+// tid: cell tid / 4, and of the cell's 256 dims the float4 blocks 4 j + tid % 4 (j = 0..15): the 4 threads of a cell read
+// consecutive bytes of the K row and consecutive float4 of qs; two shuffles sum them.  The softmax and the V sum are qsa_attn's.
+// The sums run in another order than qsa_attn's (fp32 both).  grid (chunks, QKV, n_tok), 256 threads; needs QCH * 4 == 256.
+#if QCH * 4 == 256 && QD == 256
+kernel void qsa_attn_l(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
+                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
+                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
+                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
+                       device const uint* rinfo [[buffer(8), function_constant(qsa_rows)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = QH / QKV;
+    threadgroup float qs[HPG][QD];
+    threadgroup float s[HPG][QCH];
+    threadgroup int cid[QCH];
+    const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
+    const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
+    if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; kq += sl * rinfo[0]; vq += sl * rinfo[0]; ksc += sl * rinfo[1]; vsc += sl * rinfo[1]; }
+    const int c0 = chunk * QCH;
+    const int nchunks = (QBUDGET + QCH - 1) / QCH;
+    device float* pp = part + ((uint(t) * nchunks + chunk) * QH) * (QD + 2);
+    if (uint(c0) >= width) {
+        for (int h = 0; h < HPG; ++h)
+            if (tid == 0) { pp[(g * HPG + h) * (QD + 2) + QD] = -INFINITY; pp[(g * HPG + h) * (QD + 2) + QD + 1] = 0.0f; }
+        return;
+    }
+    const int nc = min(QCH, int(width) - c0);
+    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * HPG + h) * QD + tid];
+    if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const int c = tid >> 2, qq = tid & 3;
+        float d[HPG];
+        for (int h = 0; h < HPG; ++h) d[h] = 0.0f;
+        if (c < nc) {
+            const uint rowi = uint(cid[c]) * QKV + uint(g);
+            device const char* kr = kq + rowi * QD;
+            const float4 sc4 = float4(ksc[rowi * 4], ksc[rowi * 4 + 1], ksc[rowi * 4 + 2], ksc[rowi * 4 + 3]);
+            for (int j = 0; j < 16; ++j) {
+                const int dim = (4 * j + qq) * 4;
+                const float4 kf = float4(*(device const char4*) (kr + dim)) * sc4[j >> 2];
+                for (int h = 0; h < HPG; ++h) d[h] += dot(*(threadgroup const float4*) &qs[h][dim], kf);
+            }
+        }
+        for (int h = 0; h < HPG; ++h) {
+            d[h] += simd_shuffle_xor(d[h], 1);
+            d[h] += simd_shuffle_xor(d[h], 2);
+        }
+        if (c < nc && qq == 0)
+            for (int h = 0; h < HPG; ++h) s[h][c] = d[h] * 0.0625f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float mh[HPG], lh[HPG];
+    for (int h = sg; h < HPG; h += 8) {
+        float m = -INFINITY;
+        for (int c = lane; c < nc; c += 32) m = max(m, s[h][c]);
+        m = simd_max(m);
+        float l = 0.0f;
+        for (int c = lane; c < nc; c += 32) {
+            const float p = exp(s[h][c] - m);
+            s[h][c] = p;
+            l += p;
+        }
+        l = simd_sum(l);
+        if (lane == 0) { mh[h] = m; lh[h] = l; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the V sum in qsa_attn's order (c ascending a head), the weights read 4 cells at a time
+    float acc[HPG];
+    for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
+    int c = 0;
+    for (; c + 4 <= nc; c += 4) {
+        float v4[4];
+        for (int k = 0; k < 4; ++k) {
+            const uint rowi = uint(cid[c + k]) * QKV + uint(g);
+            v4[k] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+        }
+        for (int h = 0; h < HPG; ++h) {
+            const float4 p4 = *(threadgroup const float4*) &s[h][c];
+            acc[h] = fma(p4.x, v4[0], acc[h]);
+            acc[h] = fma(p4.y, v4[1], acc[h]);
+            acc[h] = fma(p4.z, v4[2], acc[h]);
+            acc[h] = fma(p4.w, v4[3], acc[h]);
+        }
+    }
+    for (; c < nc; ++c) {
+        const uint rowi = uint(cid[c]) * QKV + uint(g);
+        const float v = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+        for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
+    }
+    for (int h = 0; h < HPG; ++h) {
+        device float* o = pp + (g * HPG + h) * (QD + 2);
+        o[tid] = acc[h];
+        if (tid == 0) { o[QD] = mh[h]; o[QD + 1] = lh[h]; }
+    }
+}
+
+#endif
+
 // grid (QH, n_tok), 256 threads: out = merge * sigmoid(gate), as prepared activations of n = QH * QD per token
 kernel void qsa_merge(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                       device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],

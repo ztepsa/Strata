@@ -98,7 +98,15 @@ static const char* gdn_scan_name(const std::string& device, int T) {
 // (N >= 6144) 128 x 64.  Other chips keep 64 x 64 (M4: no gain).  STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
 static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GEMM_TILES"); return e && std::string(e) == "0"; }();
-    if (off || device.rfind("Apple M5", 0) != 0) return;
+    if (off) return;
+    // an M1: the hyper-connection read's narrow output (hc_lr + hc = 260 of Qwen4-35B-A3B) on 128 x 32 tiles (64 x 64 computes 320
+    // columns; STRATA_PROMPT_KPROF, M1 Pro, 2K-row chunks: 247 -> 211 ms a chunk).  The wide shapes keep 64 x 64 there (128 x 64,
+    // 64 x 128 and 128 x 128 x 8 were 15-25% slower).
+    if (device.rfind("Apple M1", 0) == 0) {
+        if (Nn < 512 && Nn % 64 != 0 && Nn > 64) { tm = 128; tn = 32; }
+        return;
+    }
+    if (device.rfind("Apple M5", 0) != 0) return;
     if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; }
     else if (Nn >= 6144) { tm = 128; tn = 64; }
 }
