@@ -1218,6 +1218,15 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
         }
     }
     const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
+    if (k16 >= 0) {   // STRATA_METAL_GEMV_TILE_<type>=L,R,S,K or STRATA_METAL_GEMV_TILE=L,R,S,K (A/B, tile screens): the fp16 dense GEMV's tile,
+                      // taken only when gemv.metal instantiates it (GV16_SET); the lane sums' order follows the tile
+        const char* e = std::getenv(("STRATA_METAL_GEMV_TILE_" + std::to_string(ty)).c_str());
+        if (!(e && *e)) e = std::getenv("STRATA_METAL_GEMV_TILE");
+        int o[4];
+        if (e && std::sscanf(e, "%d,%d,%d,%d", &o[0], &o[1], &o[2], &o[3]) == 4 && gemv16_tile(o[0], o[1], o[2], o[3])) {
+            L = o[0]; Rr = o[1]; S = o[2]; K = o[3];
+        }
+    }
     const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
     const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(L) + "_" +
                            std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
