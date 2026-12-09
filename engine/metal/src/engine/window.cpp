@@ -128,6 +128,20 @@ std::string kq_down_prelude(const gguf::File& f) {
     return "";
 }
 
+// A resident window (STRATA_METAL_STREAM=0, or a Mac whose memory holds the model) reads the model itself too: the device
+// copies the shared host code uploaded for the CUDA-shaped kernels (the expert cache, the pack's dense pool, the native head)
+// are never read on Metal, as in streaming, where stream_arena gives them back.  Give them back once here as well: on a
+// 32 GB M1 Pro with GSQ-RCO resident they were ~15 GB, and macOS swapped.  STRATA_METAL_KEEP_HOST_WEIGHTS=1 keeps them.
+void resident_purge() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1") return;
+    const uint64_t g = strata::gpu::purge_device_allocations(32u << 20);
+    std::fprintf(stderr, "strata metal: resident window: %.2f GB of the host code's device weight copies given back (unused by the "
+                         "Metal window)\n", g / 1e9);
+}
+
 namespace geo = strata_metal::geo;   // engine/geo.h: the shape this build is compiled for (kCompiledGeometry); Flash-Next's numbers by default
 constexpr int N = geo::N, HC = geo::HC, LR = geo::LR, NFF = geo::NFF, TOPK = geo::TOPK, NEXP = geo::NEXP, MAXT = 8, NVOCAB_MAX = 248320;
 constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS, G_HK = geo::HK, G_HV = geo::HV, G_CONV = geo::CONV,
@@ -1859,6 +1873,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
     }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
+    if (!stream_) resident_purge();
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
     f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
@@ -3495,6 +3510,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
+    if (!stream_) resident_purge();
     if (pend_fold_ > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
         nb_ = false;
