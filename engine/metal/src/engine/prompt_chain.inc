@@ -89,9 +89,10 @@ bool Window::pc_setup(int C) {
     if (const char* e = std::getenv("STRATA_PROMPT_DN")) std::sscanf(e, "%d,%d,%d,%d", &b.dn3[0], &b.dn3[1], &b.dn3[2], &b.dn3[3]);
     if (!b.v3e) {   // STRATA_PROMPT_TM (test tooling, the v2 kernels): the plan's tile height, for the STRATA_PROMPT_GU2 / _DN2 tiles below
         b.gu3[0] = b.dn3[0] = PC_TM;
-        // an M1 (Apple7) whose experts are all i-quants: TM 32 with the gate/up tile 32,32,32,2 and the down 32,32,32,2
-        // (moe_mm_parity --bench --v2, T 4096 / 512 experts = 64 rows an expert as a 2048-row chunk of 256 experts: IQ3_S gate/up
-        // 152 -> 90 ms a layer, down 50 -> 36; IQ2_S 144 -> 106, IQ3_XXS 110 -> 85, IQ2_XS 105 -> 88, IQ1_M 123 -> 89).
+        // an M1 (Apple7) whose experts are all i-quants: TM 32, the gate/up and down tiles 32,32,64,4 (moe_mm_parity --bench --v2,
+        // T 4096 / 512 experts = the 64 rows an expert of a 2048-row chunk of 256 experts; gate/up + down a layer: IQ3_S 202 -> 105 ms,
+        // IQ3_XXS -> 100, IQ2_S -> 140, IQ2_XS -> 110, IQ2_XXS -> 99, IQ1_M gate/up 123 -> 74).  K 64 a step and 4 simdgroups: the
+        // matmul2d calls dominate (no-decode probe: 59 of 94 ms at 32,32,32,2).
         // STRATA_PROMPT_M1_TILES=0: the tiles of gu2_tile / dn2_tile.
         auto iq = [](int t) { return t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M; };
         bool all_iq = g_apple7 && !(std::getenv("STRATA_PROMPT_M1_TILES") && std::string(std::getenv("STRATA_PROMPT_M1_TILES")) == "0");
@@ -683,7 +684,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 t.name = keep.c_str(); t.tn = tn; sg = g;
             }
         };
-        if (b.m1t) { gu2 = {"_32_32_32_2", 32}; dn2 = {"_32_32_32_2", 32}; }
+        if (b.m1t) { gu2 = {"_32_32_64_4", 32}; dn2 = {"_32_32_64_4", 32}; gu2sg = dn2sg = 4; }
         if (!b.v3e) { tile_env("STRATA_PROMPT_GU2", eg.type, gu2, gu2sg, gu2s); tile_env("STRATA_PROMPT_DN2", ed.type, dn2, dn2sg, dn2s); }
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
                         (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),

@@ -246,7 +246,7 @@ struct PromptBufs {
     bool k4 = false;
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
-    bool m1t = false;            // an M1 (Apple7) with i-quant experts: the v2 expert tiles TM 32, gate/up 32,32,32,2, down 32,32,32,2
+    bool m1t = false;            // an M1 (Apple7) with i-quant experts: the v2 expert tiles TM 32, gate/up and down 32,32,64,4
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
