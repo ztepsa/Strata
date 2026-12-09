@@ -1502,7 +1502,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
         mtl::Dispatch at;
-        at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
+        // an M1: qsa_attn_l (the prompt chain's; the same arguments and rows variant).  STRATA_METAL_QSA_L=0: qsa_attn
+        static const bool qsa_l = g_apple7 && !(std::getenv("STRATA_METAL_QSA_L") && std::string(std::getenv("STRATA_METAL_QSA_L")) == "0");
+        const char* qan = qsa_l ? "qsa_attn_l" : "qsa_attn";
+        at.p = rw ? P(lqsa_, qan, rc, std::string(qan) + "#rows") : P(lqsa_, qan, {}, qan);
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(KQ), mtl::Arg::B(VQ), mtl::Arg::B(KS),
                    mtl::Arg::B(VS), mtl::Arg::B(qids_), mtl::Arg::B(part_), mtl::Arg::V(a)};
         if (rw) at.args.push_back(mtl::Arg::B(rinfo_));
