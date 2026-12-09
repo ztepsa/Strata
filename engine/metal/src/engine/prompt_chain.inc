@@ -497,8 +497,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               G_QPREP, nT, 256);
+            // the matrix scoring also on an M1 (qsa_prompt_parity: PASS there; pos0 30000, T 2048: 33.8 -> 4.4 ms a layer);
+            // its attention stays qsa_attn (qsa_attn_mm 128 against 99 ms there).  STRATA_PROMPT_SCORE_MM=0: qsa_score
+            static const bool score_mm_m1 = g_apple7 && !(std::getenv("STRATA_PROMPT_SCORE_MM") && std::string(std::getenv("STRATA_PROMPT_SCORE_MM")) == "0");
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
-                if (b.k4)
+                if (b.k4 || score_mm_m1)
                     D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                                  mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);

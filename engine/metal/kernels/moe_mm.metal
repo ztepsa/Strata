@@ -312,9 +312,14 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
                      device const uchar* W1 [[buffer(6)]], device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                    uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int NTH = SG * 32;
-    threadgroup half wg[TN * TK];
-    threadgroup half wu[TN * TK];
-    threadgroup float ot[TM * TN];
+    // the output staging (TM x TN floats) reuses the two weight tiles when it fits (TM <= TK): they are free after the K loop's
+    // last barrier, and the smaller threadgroup footprint lets more threadgroups share a core (an M1's 32,32,64,4: 14 -> 10 KB)
+    constexpr bool OT_IN_W = TM * TN * 2 <= 2 * TN * TK;
+    threadgroup half wgu[2 * TN * TK];
+    threadgroup float ot_own[OT_IN_W ? 1 : TM * TN];
+    threadgroup half* wg = wgu;
+    threadgroup half* wu = wgu + TN * TK;
+    threadgroup float* ot = OT_IN_W ? (threadgroup float*) wgu : ot_own;
     threadgroup uint tab[fmt<F>::TAB];
     load_tab<F>(tab, tid, NTH);
     const int2 tl = tiles[tg.y];
