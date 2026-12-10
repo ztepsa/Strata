@@ -14,7 +14,7 @@ changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token dec
 |---|---:|---:|---:|---|
 | released engine 0.1.77 (GSQ not offered; with the kernels below, streaming) | 30.0 tok/s | 29.2 | 253 tok/s | 3/3 |
 | this branch, decode work only (2026-12-09) | 45.2 | 42.0 | 270 | 3/3 |
-| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5 and the Latin draft head, below) | **47.7** | **44.7** | **444** | 3/3 |
+| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5 and the Latin draft head, below) | **48.2** | **45.2** | **447** | 3/3 |
 | llama.cpp `0a59041a3`, same file, MTP 2 drafts | 34.0 | 33.8 | 250 | 3/3 |
 
 2-token decode window, GPU ms: 46.0 (released, streaming) -> 46 (resident) -> 36.5 (fp16 path) -> 35.4 (CTAB off) ->
@@ -113,6 +113,13 @@ needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MT
   type): every expert class 11-101% slower (the prompt kernels gain: item 2 above); a one-pass `qsa_score` over the
   window's tokens: 0.79 -> 0.86 ms at 63K; the HC down kernel's tiles (`STRATA_METAL_GRD`): within 3%; the fused GDN input
   GEMM in the prompt (`STRATA_METAL_GDN_FUSE=1`): no change.
+- Prompt attention by traffic (the split kernel moves ~7.7 GB a layer and 2K chunk at depth: K/V, q per chunk, partials,
+  merge): a flash-style `qsa_flash_l` (one threadgroup a token and kv head, online softmax, the gated fp16 out, no merge;
+  parity better than qsa_flash's) 34.6 / 69.7 ms against 30.9 / 61.7 for `qsa_attn_l` + merge at pos 0 / 30K; blocks of
+  2 / 4 / 8 chunks a threadgroup (fewer q loads and partials) 28.0 / 27.4 / 27.2 against 26.6 ms. The split kernel's
+  parallelism wins: not traffic-bound. Also no gain: the HC up GEMM's tiles, the fp16 experts' wider tiles.
+- `presence_penalty`: the server's model-card 1.5 applies only to a request that names no sampling at all (xbench names
+  temperature / top_p / top_k, so the speed numbers run without it); an agent runtime that names none pays it in drafts.
 - At 63K a decode window costs ~2 ms more than a short one, all in QSA: `qsa_score` 0.79, `qsa_topk` 0.63, `qsa_attn_l`
   +0.49, `qsa_merge` +0.14 ms.
 - `gr_downr` (`STRATA_METAL_GRDR=2`, R rows a threadgroup share the xn loads, bit-identical): -7% on the HC down, within
