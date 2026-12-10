@@ -14,7 +14,7 @@ changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token dec
 |---|---:|---:|---:|---|
 | released engine 0.1.77 (GSQ not offered; with the kernels below, streaming) | 30.0 tok/s | 29.2 | 253 tok/s | 3/3 |
 | this branch, decode work only (2026-12-09) | 45.2 | 42.0 | 270 | 3/3 |
-| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5, the Latin draft head and 4096-row prompt chunks, below) | **48.0** | **46.3** | **473** | 3/3 |
+| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5, the Latin draft head and 4096-row prompt chunks, below) | **48.2** | **45.9** | **484** | 3/3 |
 | llama.cpp `0a59041a3`, same file, MTP 2 drafts | 34.0 | 33.8 | 250 | 3/3 |
 
 2-token decode window, GPU ms: 46.0 (released, streaming) -> 46 (resident) -> 36.5 (fp16 path) -> 35.4 (CTAB off) ->
@@ -71,6 +71,12 @@ GPU's peak), attention 7%, the DeltaNet scan 4%. Now 4.4 s, prefill at 63.5K 270
    threadgroup, one weight decode: IQ3_S gate/up 53.7 -> 50.2 ms a layer at 64 rows an expert, 95.4 -> 87.8 at 128; 63K
    prefill 465 -> 473 tok/s with 4096-row chunks. 64-row tiles (paired) were worse (1.23x padding against 1.12x).
    The dense GEMMs at 4096-row chunks: 64 x 64 still best (~4.7 TFLOP/s; 128 x 64 and 128 x 128 x 8 15-20% slower).
+8. **The prompt's top-k on `qsa_topk2`** (the decode window's parallel radix select; `qsa_parity`: 0 of 6153 ids differ
+   from the CPU's sort): a 22K prompt's top-k 1266 -> 227 ms, 63K prefill 473 -> 483 tok/s. `STRATA_PROMPT_TOPK2=0` / `=1`.
+9. **`stage_w`'s decoded weights in 4-wide threadgroup stores** (the same halves; parity errors unchanged): IQ3_S gate/up
+   87.8 -> 85.9 ms a layer at 128 rows an expert, down 41.6 -> 41.1; 63K prefill 484 tok/s (needles 490).
+10. **`gr_norm_h` with the row in registers** (gr_norm2's way, the same arithmetic): the kernel ~10% faster, ~0.2% of a
+    prompt.
 
 4096-row chunks (`STRATA_METAL_PROMPT_CHUNK=4096`): no gain with the first tiles, +4-6% with the paired / constant-table expert
 kernels (63K 447 -> 465, 111K 439 -> 465 tok/s; the chunk buffers ~2 GiB more); 6144 / 8192 no better. Measured and not taken
@@ -139,6 +145,13 @@ needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MT
   +0.49, `qsa_merge` +0.14 ms.
 - `gr_downr` (`STRATA_METAL_GRDR=2`, R rows a threadgroup share the xn loads, bit-identical): -7% on the HC down, within
   the noise of a window; 3-4 rows spill registers.
+- Prompt attention with both kv groups a threadgroup (`qsa_attn_l2`: the 64 cell ids loaded once, a cell's two K / V rows
+  side by side, q as half; parity PASS): 33.7 / 67.1 ms against 26.6 / 54.1 for `qsa_attn_l` at pos 0 / 30K. Fewer,
+  heavier threadgroups lose again, as the chunk blocks did.
+- `mm_gu2*`'s SwiGLU output in half4 stores: 85.8 against 85.9 ms (no change). `gemm_hc_up` is already one kernel (GEMM
+  into threadgroup memory, the sigmoid mix as its epilogue): nothing redundant to drop.
+- What is left: no measured lever for the last ~4% of decode or ~3% of prefill at 63K. The next step would be the GPU's
+  counters (Instruments' Metal System Trace with counters, a 2-token window and a prompt chunk) and kernels designed from them.
 
 ## Where a 2-token window goes now (`STRATA_METAL_KPROF=2`, 32.3 ms, 954 dispatches in 593 barrier groups)
 
