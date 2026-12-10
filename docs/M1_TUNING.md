@@ -13,7 +13,8 @@ changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token dec
 | | Short decode | Decode at ~63K | Cold prefill (63K) | Needles |
 |---|---:|---:|---:|---|
 | released engine 0.1.77 (GSQ not offered; with the kernels below, streaming) | 30.0 tok/s | 29.2 | 253 tok/s | 3/3 |
-| **this branch** | **45.2** | **42.0** | **270** | 3/3 |
+| this branch, decode work only (2026-12-09) | 45.2 | 42.0 | 270 | 3/3 |
+| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5 and the Latin draft head, below) | **47.7** | **44.7** | **444** | 3/3 |
 | llama.cpp `0a59041a3`, same file, MTP 2 drafts | 34.0 | 33.8 | 250 | 3/3 |
 
 2-token decode window, GPU ms: 46.0 (released, streaming) -> 46 (resident) -> 36.5 (fp16 path) -> 35.4 (CTAB off) ->
@@ -70,6 +71,12 @@ Measured and not taken (prompt): 4096-row chunks (no gain), TM 64 tiles (1.46x p
 `mm_gu6` / `mm_down6` (they decode straight into the M5's register layout: wrong on an M1), the two-dispatch HC read
 (`gr2.metal`, slower on the M1).
 
+7. **Profile settings** (the benchmark harness's run config, not the engine): `sampling.strata_tune.spec_min_p` 0.5 (a draft the
+   drafter is less sure of is not verified: a 1-token window, ~24.5 ms once warm, against ~33 ms for 2 tokens; decode
+   41.3 / 52.2 / 46.1 -> 43.4 / 52.6 / 46.6 tok/s over 3 x 400 tokens, each server start's first 1-token windows included)
+   and `STRATA_METAL_DRAFT_VOCAB=terminal/data/draft_vocab_latin.bin` (the draft head over 62K of 106K tokens: a draft
+   round 2.82 -> 2.27 ms, +2%; `draft_vocab_en.bin` 2.00 ms, +2.5%; acceptance unchanged on English text).
+
 ## Measured and not taken
 
 - `--spec 3` (2 drafts): 31.8 / 49.7 / 35.4 tok/s prose / code / list against 39.9 / 49.1 / 43.2 for `--spec 2`
@@ -77,6 +84,14 @@ Measured and not taken (prompt): 4096-row chunks (no gain), TM 64 tiles (1.46x p
 - `STRATA_METAL_GEMV_NR=2` (no change), `STRATA_METAL_HCLD=1` (43.3 ms, worse, as on the M5 Max).
 - M1 fp16 dense GEMV tiles (`STRATA_METAL_M1_GEMV=1`): each kernel class faster alone (IQ4_XS 2.27 -> 1.58 ms), no gain
   in a whole window (31.95 against 32.00 ms): the window is bound by its ~590 dependent barrier groups, not one kernel.
+- Kernel fusion: `STRATA_METAL_NOBARRIER=1` (measurement) drops every barrier but those before index readers: a 2-token
+  window 32.0 -> 30.3 ms GPU, the ceiling of what fusing could give (`gr_norm_comb` and the like: ~0.3-0.5 ms).
+- `gdn_step8` (1024 threads a head): the step 1.24 -> 2.44 ms; constant-memory grids in decode (`STRATA_METAL_CTAB` per
+  type): every expert class 11-101% slower (the prompt kernels gain: item 2 above); a one-pass `qsa_score` over the
+  window's tokens: 0.79 -> 0.86 ms at 63K; the HC down kernel's tiles (`STRATA_METAL_GRD`): within 3%; the fused GDN input
+  GEMM in the prompt (`STRATA_METAL_GDN_FUSE=1`): no change.
+- At 63K a decode window costs ~2 ms more than a short one, all in QSA: `qsa_score` 0.79, `qsa_topk` 0.63, `qsa_attn_l`
+  +0.49, `qsa_merge` +0.14 ms.
 - `gr_downr` (`STRATA_METAL_GRDR=2`, R rows a threadgroup share the xn loads, bit-identical): -7% on the HC down, within
   the noise of a window; 3-4 rows spill registers.
 
