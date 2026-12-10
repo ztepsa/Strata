@@ -730,6 +730,9 @@ private:
     bool mtp_ovl_ = !(std::getenv("STRATA_METAL_MTP_OVERLAP") && std::string(std::getenv("STRATA_METAL_MTP_OVERLAP")) == "0");
     void* mtp_async_ = nullptr;
     void mtp_wait() { if (mtp_async_) { cx_->wait_async(mtp_async_); mtp_async_ = nullptr; } }
+    // a prompt's drafter rows before this cell are skipped (Window::prompt sets it): the draft layer attends to the 2051 cells
+    // up to its own (mtp_encode: first = cell0 - 2050), so on a long prompt only the rows of its last window are read again
+    int64_t mtp_keep_from_ = 0;
     mtl::Buffer mpemb_;                    // the drafter's prompt embedding rows (mtp_prefill, one command buffer)
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)
@@ -3315,6 +3318,9 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     mtp_wait();   // (the previous chunk's rows share the cache, the scratch and the embedding rows)
+    if (cell0 + n <= mtp_keep_from_) return true;   // the whole chunk is before the prompt's last drafter window
+    int64_t c_first = 0;
+    if (mtp_keep_from_ > cell0) c_first = (mtp_keep_from_ - cell0) / MAXT * MAXT;
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -3325,7 +3331,7 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     membp_ = &mpemb_;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
-    for (int64_t c = 0; c < n; c += MAXT) {
+    for (int64_t c = c_first; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);

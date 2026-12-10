@@ -317,6 +317,8 @@ bool Window::pc_host_rows(const int64_t* tokens, int nT, int64_t pos0, const int
 // one chunk of nT rows at cells pos0.. (the window state is exactly at pos0 before, at pos0 + nT after).  next_tokens: the
 // following chunk of the same prompt, whose host rows are computed on a thread while this chunk runs on the GPU.
 bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& err, const int64_t* next_tokens, int next_nT) {
+    static const bool ptimes = std::getenv("STRATA_METAL_PROMPT_TIMES") != nullptr;   // (measurement) a line a chunk: host before the GPU, the run, after
+    const double tc0 = now_ms();
     PromptBufs& b = pb_;
     strata::core::SessionState& ss = *ss_;
     const double th0 = now_ms();
@@ -828,8 +830,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             return h;
         });
     }
+    const double tc1 = now_ms();
     const double g = cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
+    const double tc2 = now_ms();
+    struct PtLine { bool on; double t0, t1, t2, g; int nd; int64_t pos; ~PtLine() { if (on) std::fprintf(stderr, "strata metal: prompt chunk pos %lld: %d dispatches, host before %.1f ms, run %.1f ms (GPU %.1f), after %.1f ms\n", (long long) pos, nd, t1 - t0, t2 - t1, 1000.0 * g, now_ms() - t2); } } ptl{ptimes, tc0, tc1, tc2, g, (int) ds.size(), pos0};
     hp_ = 1 - hp_;
     // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
     if (ple_on_) {
@@ -864,7 +869,12 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
-    struct MtpJoin { Window* w; ~MtpJoin() { w->mtp_wait(); w->pc_drain(); } } mtp_join{this};   // (every way out waits for the drafter's last rows)
+    struct MtpJoin { Window* w; ~MtpJoin() { w->mtp_wait(); w->pc_drain(); w->mtp_keep_from_ = 0; } } mtp_join{this};   // (every way out waits for the drafter's last rows)
+    // the drafter's prompt rows: only the prompt's last draft window (2051 cells, mtp_encode) and a group of margin are read again.
+    // M1 Pro, 63K-token prompt: ~0.32 s of drafter rows a 2K-row chunk.  STRATA_METAL_MTP_PREFILL_ALL=1: every row, as before
+    // (a later request that reuses a prefix ending far before this prompt's end then drafts from the rows it has)
+    static const bool mtp_all = std::getenv("STRATA_METAL_MTP_PREFILL_ALL") && std::string(std::getenv("STRATA_METAL_MTP_PREFILL_ALL")) == "1";
+    mtp_keep_from_ = mtp_all ? 0 : std::max<int64_t>(0, pos0 + n - 2051 - 2 * MAXT);
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }
