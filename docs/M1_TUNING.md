@@ -3,7 +3,7 @@
 Machine: MacBook Pro M1 Pro (10-core CPU, 16-core GPU, MTLGPUFamilyApple7), 32 GB, macOS 27, Metal cap raised to
 29,696 MiB (`sudo sysctl iogpu.wired_limit_mb=29696`). Model: ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of Qwen4-35B-A3B
 (shard 1 15.5 GB; shard 2 = the n-gram table), Strata's MTP draft layer (`Qwen4-35B-A3B-MTP.strata`, Dec 7 head),
-`--spec 2`, 64K context, one slot, text only. Base: release 0.2.29 / engine 0.1.77 (`c6957016d`).
+`--spec 2`, 64K context, one slot, text only (pictures since: Memory 7). Base: release 0.2.29 / engine 0.1.77 (`c6957016d`).
 
 Measured with a local benchmark harness (an xbench-style speed test: streaming wall clock, cold prompts) and, for single
 changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token decode window.
