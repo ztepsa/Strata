@@ -137,6 +137,27 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     const uint c = tg.x, t = tg.y, n = a.n_embd;
     device float* r = R + (t * a.hc + c) * n;
     const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    device half* o = xnh + (t * a.hc + c) * n;
+    device const float* w = w_norm + c * n;
+    if (n == uint(GR_NJ * 256)) {   // the row in registers, its loads issued together (gr_norm2's way): the same arithmetic in the same order
+        float rv[GR_NJ], bv[GR_NJ], wv[GR_NJ];
+        for (int j = 0; j < GR_NJ; ++j) rv[j] = r[tid + 256 * j];
+        if (a.apply) {
+            for (int j = 0; j < GR_NJ; ++j) bv[j] = bo[t * n + tid + 256 * j];
+            for (int j = 0; j < GR_NJ; ++j) { rv[j] = fma(bv[j], g, rv[j]); r[tid + 256 * j] = rv[j]; }
+        }
+        for (int j = 0; j < GR_NJ; ++j) wv[j] = w[tid + 256 * j];
+        float ss = 0.0f;
+        for (int j = 0; j < GR_NJ; ++j) ss = fma(rv[j], rv[j], ss);
+        ss = simd_sum(ss);
+        if (lane == 0) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float rs = rsqrt(tot / float(n) + a.eps);
+        for (int j = 0; j < GR_NJ; ++j) o[tid + 256 * j] = half(rv[j] * wv[j] * rs);
+        return;
+    }
     float ss = 0.0f;
     for (uint d = tid; d < n; d += 256) {
         float v = r[d];
@@ -152,8 +173,6 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     float tot = 0.0f;
     for (int i = 0; i < 8; ++i) tot += part[i];
     const float rs = rsqrt(tot / float(n) + a.eps);
-    device half* o = xnh + (t * a.hc + c) * n;
-    device const float* w = w_norm + c * n;
     for (uint d = tid; d < n; d += 256) o[d] = half(r[d] * w[d] * rs);
 }
 
