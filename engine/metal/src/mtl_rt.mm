@@ -613,6 +613,20 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }
 
+// STRATA_METAL_NOBARRIER=1 (measurement only: the results are WRONG): no barriers between a graph's groups, so a window's GPU
+// time without its dependency boundaries - the ceiling of what fusing kernels could save
+static bool metal_nobarrier() {
+    static const bool v = std::getenv("STRATA_METAL_NOBARRIER") && std::string(std::getenv("STRATA_METAL_NOBARRIER")) == "1";
+    return v;
+}
+// the barriers that stay under STRATA_METAL_NOBARRIER: before the kernels that read indices a predecessor writes (the routed
+// experts' plan, the QSA cell lists, argmax, gathers): without them they read garbage ids and fault
+static bool keep_barrier(const std::string& n) {
+    for (const char* w : {"moe_", "qsa_", "argmax", "gather", "embd", "ple", "route", "mm_", "tok"})
+        if (n.find(w) != std::string::npos) return true;
+    return false;
+}
+
 double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     if (!ds || count == 0) return 0.0;
     static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
@@ -621,8 +635,10 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         id<MTLComputePipelineState> cur_pso = nil;
+        // STRATA_METAL_NOBARRIER=1 (measurement only: the results are WRONG): no barrier between the groups, so the GPU time
+        // of a window without its dependency boundaries - the ceiling of what fusing kernels could save
         for (size_t i = 0; i < count; ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (i > 0 && ds[i].barrier && (!metal_nobarrier() || keep_barrier(ds[i].p->name))) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_flat(enc, ds[i], cur_pso);
         }
         [enc endEncoding];
@@ -653,7 +669,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const size_t nd = std::min(count, ds.size());
         for (size_t i = 0; i < nd; ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (i > 0 && ds[i].barrier && (!metal_nobarrier() || keep_barrier(ds[i].p->name))) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
         }
         [enc endEncoding];
@@ -680,7 +696,7 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         for (size_t i = 0; i < ds.size(); ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (i > 0 && ds[i].barrier && (!metal_nobarrier() || keep_barrier(ds[i].p->name))) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
         }
         [enc endEncoding];

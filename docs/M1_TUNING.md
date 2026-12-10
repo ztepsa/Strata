@@ -32,17 +32,53 @@ changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token dec
    stayed), so GSQ-RCO (15.1 GB) stays resident on 32 GB: 7.1 GiB free at the lowest, no swap.
 4. **M1 defaults** (`g_apple7`; every `STRATA_METAL_*` variable still decides when set):
    - the fp16 decode windows for a resident model with i-quant experts (before: only files named `-IQ3_S-` / `-Q2_0-`):
-     46.0 -> 36.5 ms; M1 GPUs do half arithmetic at twice the float rate;
+     46.0 -> 36.5 ms (half activations and products: less register and memory traffic);
    - `CTAB` off (the i-quant grids copied to threadgroup memory): 36.5 -> 35.4 ms;
    - i-quant expert tiles: gate/up `8,1,4` (32,1,4 34.99 ms; 16,1,4 32.84; 32,2,4 52.55; 8,2,4 52.00), down `8,2,4`.
 5. **fp16 IQ3_S / IQ3_XXS experts** (`moe_gu16` / `moe_down16`), per kernel, opt-in `STRATA_METAL_F16_EXPERTS=1`:
    ~0.4 ms of 33 (the i-quant decode bounds these kernels, not the products).
+6. **`qsa_attn_l`** (decode and prompt): the attention scores with 4 threads a cell instead of a 32-lane `simd_sum` per
+   cell and head, the V sum reading the weights 4 cells at a time in `qsa_attn`'s order. `qsa_prompt_parity`
+   (`QSA_ALT=qsa_attn_l`) PASS; T 2048: 45.7 -> 26.6 ms a layer at position 0, 92.3 -> 54.1 at 30K. Decode window
+   32.15 -> 31.95 ms. `STRATA_PROMPT_QSA_L=0` / `STRATA_METAL_QSA_L=0`: `qsa_attn`.
+
+## Prompt processing on the M1 (the prompt chain without the M5's matrix-unit layout: the v2 expert kernels)
+
+A 2048-row chunk, `STRATA_PROMPT_KPROF`, at the start 6.5 s of GPU: the routed experts 55% (0.9 TFLOP/s: 16-row tiles
+with a 16-deep K step, each expert's weights decoded ~4 times a chunk), the dense GEMMs 29% (~4.5 TFLOP/s, near the
+GPU's peak), attention 7%, the DeltaNet scan 4%. Now 4.4 s, prefill at 63.5K 270 -> see Results.
+
+1. **Expert tiles** (`b.m1t`: an M1 whose experts are all i-quants): TM 32, gate/up and down `32,32,64,4` (K 64 a step,
+   4 simdgroups). `moe_mm_parity --bench --v2` (T 4096 / 512 experts = the 64 rows an expert of a 2K chunk of 256),
+   gate/up + down a layer: IQ3_S 202 -> 105 ms, IQ3_XXS -> 100, IQ2_S -> 140, IQ2_XS -> 110, IQ2_XXS -> 99. Parity PASS.
+   The no-decode probe (`MM_PROBE=1`) puts the matmul2d calls at ~60% of the gate/up time. `STRATA_PROMPT_M1_TILES=0`
+   restores the old tiles; `STRATA_PROMPT_TM` / `STRATA_PROMPT_GU2[_<type>]` / `STRATA_PROMPT_DN2[_<type>]` screen others.
+2. **`mm_gu2`'s output staging inside its weight tiles** (free after the K loop): 14 -> 10 KB a threadgroup, more
+   threadgroups a core (an M1 core seems to hold ~32 KB): gate/up IQ3_S 67.0 -> 63.0 ms, IQ2_S 93.3 -> 72.3 (its grid
+   table alone is 8.3 KB), IQ2_XS 71.3 -> 62.8.
+3. **`qsa_score_mm`** on the M1 (the matrix indexer scoring; its non-M5 path passes `qsa_prompt_parity`): 33.8 -> 4.4 ms
+   a layer at 30K. `qsa_attn_mm` / `qsa_flash` stay off (128 / 150 against 99 ms on the M1). `STRATA_PROMPT_SCORE_MM=0`.
+4. **`gdn_scanr_4_8`** (bit-identical, the M4's pick): 277 -> 221 ms a chunk.
+5. **The 260-wide HC GEMM on 128 x 32 tiles** (64 x 64 computes 320 columns): 247 -> 211 ms a chunk. The wide shapes
+   keep 64 x 64 (128 x 64, 64 x 128, 128 x 128 x 8 were 15-25% slower). `STRATA_METAL_GEMM_T=N:K:TM:TN:SG,...` screens.
+6. **The drafter's prompt rows only for the prompt's last draft window.** `mtp_prefill` ran the draft layer's K/V over
+   every prompt row in groups of 8 (~0.32 s a chunk, beside the chain on the GPU: a chunk's wall 5022 against 4702 ms
+   GPU); the draft layer attends to the 2051 cells up to its own, so rows before `pos0 + n - 2051 - 16` are skipped.
+   `STRATA_METAL_MTP_PREFILL_ALL=1`: every row. `STRATA_METAL_PROMPT_TIMES=1` prints a chunk's host / wall / GPU times.
+
+Measured and not taken (prompt): 4096-row chunks (no gain), TM 64 tiles (1.46x padding: slower), the M5's ragged
+`mm_gu6` / `mm_down6` (they decode straight into the M5's register layout: wrong on an M1), the two-dispatch HC read
+(`gr2.metal`, slower on the M1).
 
 ## Measured and not taken
 
 - `--spec 3` (2 drafts): 31.8 / 49.7 / 35.4 tok/s prose / code / list against 39.9 / 49.1 / 43.2 for `--spec 2`
   (a 3-token window 46.3 ms against 33.3; two draft rounds 5.4 ms against 2.9).
 - `STRATA_METAL_GEMV_NR=2` (no change), `STRATA_METAL_HCLD=1` (43.3 ms, worse, as on the M5 Max).
+- M1 fp16 dense GEMV tiles (`STRATA_METAL_M1_GEMV=1`): each kernel class faster alone (IQ4_XS 2.27 -> 1.58 ms), no gain
+  in a whole window (31.95 against 32.00 ms): the window is bound by its ~590 dependent barrier groups, not one kernel.
+- `gr_downr` (`STRATA_METAL_GRDR=2`, R rows a threadgroup share the xn loads, bit-identical): -7% on the HC down, within
+  the noise of a window; 3-4 rows spill registers.
 
 ## Where a 2-token window goes now (`STRATA_METAL_KPROF=2`, 32.3 ms, 954 dispatches in 593 barrier groups)
 
