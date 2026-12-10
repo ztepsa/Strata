@@ -139,10 +139,10 @@ int main(int argc, char** argv) {
                       : v4 ? cx.pipeline(lib, "mm_gu4_" + std::to_string(gu) + "_" + std::to_string(MS) + tl.substr(tl.find('_')),
                                          mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0))
                       : v3 ? cx.pipeline(lib, "mm_gu3_" + std::to_string(gu) + "_" + tl, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr))
-                           : cx.pipeline(lib, (pair ? (std::getenv("MM_CTAB") ? "mm_gu2pc_" : "mm_gu2p_") : v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl,
+                           : cx.pipeline(lib, (pair ? (std::getenv("MM_QUAD") ? (std::getenv("MM_CTAB") ? "mm_gu2qtrue_" : "mm_gu2qfalse_") : std::getenv("MM_CTAB") ? "mm_gu2pc_" : "mm_gu2p_") : v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl,
                                          pair ? (std::getenv("MM_CTAB") ? mtl::Constants().b(23, true) : mtl::Constants()) : probe),
                   pdn = v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
-                           : cx.pipeline(lib, (pair ? (std::getenv("MM_CTAB") ? "mm_down2pc_" : "mm_down2p_") : v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl),
+                           : cx.pipeline(lib, (pair ? (std::getenv("MM_QUAD") ? (std::getenv("MM_CTAB") ? "mm_down2qtrue_" : "mm_down2qfalse_") : std::getenv("MM_CTAB") ? "mm_down2pc_" : "mm_down2p_") : v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl),
                                          pair && std::getenv("MM_CTAB") ? mtl::Constants().b(23, true) : mtl::Constants()),
                   pgat = cx.pipeline(lib, "mm_gather");
     // the two grids mm_scan publishes for the GEMMs of one layer: the tile's TN (and, for v3, its SG) decides them

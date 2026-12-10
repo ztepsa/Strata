@@ -724,6 +724,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         // mm_down2p, the same sums).  STRATA_PROMPT_PAIR=0: one tile a threadgroup
         static const bool pair_env = !(std::getenv("STRATA_PROMPT_PAIR") && std::string(std::getenv("STRATA_PROMPT_PAIR")) == "0");
         static const bool pc_ctab = !(std::getenv("STRATA_PROMPT_CTAB") && std::string(std::getenv("STRATA_PROMPT_CTAB")) == "0");
+        static const bool pc_quad = !(std::getenv("STRATA_PROMPT_QUAD") && std::string(std::getenv("STRATA_PROMPT_QUAD")) == "0");
         const bool m1pair = b.m1t && !stream_ && pair_env && b.tm == 32 && (gu2.name == std::string("_32_32_64_4") || gu2.name == std::string("_32_32_32_2")) &&
                             (dn2.name == std::string("_32_32_64_4") || dn2.name == std::string("_32_32_32_2"));
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
@@ -762,7 +763,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             // the i-quant grids from constant memory, no threadgroup table (moe_mm_parity --bench --pair, MM_CTAB=1, gate/up a layer:
             // IQ2_S 66.1 -> 54.4 ms, IQ2_XS 57.2 -> 51.3, IQ2_XXS 53.0 -> 49.5, IQ3_S 56.1 -> 53.8, IQ3_XXS 52.3 -> 51.1).  STRATA_PROMPT_CTAB=0: off
             const bool ct = pc_ctab && eg.type != ref::IQ1_M && std::string(gu2.name) == "_32_32_64_4";   // (instantiated at the M1 tile only)
-            const std::string fn = std::string(ct ? "mm_gu2pc_" : "mm_gu2p_") + std::to_string(eg.type) + gu2.name;
+            // quad tiles: up to four 32-row tiles of an expert a threadgroup, one weight decode (moe_mm_parity --bench --pair MM_QUAD=1,
+            // gate/up a layer: IQ3_S 53.7 -> 50.2 ms at 64 rows an expert, 95.4 -> 87.8 at 128).  STRATA_PROMPT_QUAD=0: pairs
+            const bool qd = pc_quad && std::string(gu2.name) == "_32_32_64_4";
+            const std::string fn = qd ? std::string(ct ? "mm_gu2qtrue_" : "mm_gu2qfalse_") + std::to_string(eg.type) + gu2.name
+                                      : std::string(ct ? "mm_gu2pc_" : "mm_gu2p_") + std::to_string(eg.type) + gu2.name;
             gu.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn + "#ct") : P_(b.lib, fn);
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2.name;
@@ -788,7 +793,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                               std::string(dn2.name) == "_32_32_64_4";
             const bool ct = k128;
             const std::string dtile = k128 ? std::string("_32_32_128_4") : std::string(dn2.name);
-            const std::string fn = std::string(ct ? "mm_down2pc_" : "mm_down2p_") + std::to_string(ed.type) + dtile;
+            const bool qd = pc_quad && std::string(dn2.name) == "_32_32_64_4";   // (down 24.9 -> 23.7 / 44.5 -> 41.6 ms)
+            const std::string fn = qd ? std::string(ct ? "mm_down2qtrue_" : "mm_down2qfalse_") + std::to_string(ed.type) + dtile
+                                      : std::string(ct ? "mm_down2pc_" : "mm_down2p_") + std::to_string(ed.type) + dtile;
             dn.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn + "#ct") : P_(b.lib, fn);
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
