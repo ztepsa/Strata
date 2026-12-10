@@ -490,7 +490,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
                   {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                    mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-                  G_HV * 4, 1, 32 * 4);
+                  G_HV * 4, 1, 32 * gdn_scan_ib(gdn_scan_name(cx_->device_name(), nT)));
             }
             if (b.fused)
                 D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
@@ -538,7 +538,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
             }
-            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            // an M1: the decode window's qsa_topk2 (a parallel radix select; qsa_parity: the same ids as the CPU's sort, as qsa_topk's):
+            // 22K-token prompt, 4096-row chunks: the top-k 1266 -> 227 ms, the prompt -1.3%.  STRATA_PROMPT_TOPK2=0 / =1 decides
+            static const bool topk2 = [] {
+                const char* e = std::getenv("STRATA_PROMPT_TOPK2");
+                if (e && *e) return std::string(e) != "0";
+                return g_apple7;
+            }();
+            D(P_(b.lqsa, topk2 ? "qsa_topk2" : "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
             if (b.k4) {
                 const uint32_t nq = (uint32_t) nT * G_QOUT;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
