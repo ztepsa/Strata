@@ -77,6 +77,29 @@ Measured and not taken (prompt): 4096-row chunks (no gain), TM 64 tiles (1.46x p
    and `STRATA_METAL_DRAFT_VOCAB=terminal/data/draft_vocab_latin.bin` (the draft head over 62K of 106K tokens: a draft
    round 2.82 -> 2.27 ms, +2%; `draft_vocab_en.bin` 2.00 ms, +2.5%; acceptance unchanged on English text).
 
+## Memory, long contexts and batch slots (2026-12-10)
+
+1. **No dead core K/V carve on Metal** (`qsa_set_kv_external`, core/layer.cpp; set by generate.cpp on Metal, not with
+   `--loop-adapter`; `STRATA_METAL_CORE_KV=1`: as before). The window keeps every sequence's K/V and indexer rows and binds
+   the sessions' QSA states to them, and `session_zero` notes the sessions' own device buffers are not read on Metal - yet
+   `session_init` carved fp16 K/V pools and pooled rows at `--max-context` for every session (~22 KB a token and sequence;
+   the measured growth was 35 KB a token with the window's own 11.8 KB). 64K: Metal at load 32.77 -> 31.45 GiB, peak
+   35.74 -> 34.43; 4x64K peak 44.6 -> 37.9 GiB; 2x128K 46.6 -> 38.6. 256K fits now (2.5 GiB free at the lowest, no swap).
+2. **Batch slots bound to their sets** (`slots_init`): a slot session's QSA states point at its set's buffers, as the main
+   session's do, so a parked slot saves its real K/V. 3 conversations on 2 slots with `--conversation-cache-mib 1024`: each
+   parks in ~30 ms and restores in ~15 ms, every second turn recalls its own code (first token after 0.5 s). Strata turns
+   the conversation cache off by itself on this Mac ("not enough free RAM"): ask for it.
+3. **`gdn_step`'s half plane at the row `tr`**: a batch window's rows (t = 0 there) all wrote row 0's. Bit-identical for one
+   sequence.
+4. **Batch windows on the fp16 path** (Apple7 default, `STRATA_METAL_F16_ROWS=0/1`): `gdn_step#rows` and `qsa_merge#rows`
+   write the half planes. 2 greedy requests together answer exactly as each alone (the float rows drifted from the fp16
+   single path); 4x64K: 15.3 tok/s each with 4 at once, 60.9 aggregate (was 12.3 / 48.3); 2x128K: 27-28 each (was ~22).
+5. **`--prefill 2048` beside batch slots** (the serve layer's prompt piece): the other slots pause ~5.5 s between a long
+   prompt's pieces (4096: ~10 s; 1024: ~3 s), the reader 289 -> 261 tok/s beside 3 decoding slots.
+
+Long contexts (one slot): decode 47.7 short, 45.0 at 63K, 42.9 at 111K, 41.6 at 212K; prefill 444 / 439 / 421 tok/s;
+needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MTP drafts only while one slot decodes.
+
 ## Measured and not taken
 
 - `--spec 3` (2 drafts): 31.8 / 49.7 / 35.4 tok/s prose / code / list against 39.9 / 49.1 / 43.2 for `--spec 2`
