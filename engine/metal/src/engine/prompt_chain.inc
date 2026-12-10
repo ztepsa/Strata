@@ -424,9 +424,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "gr_epi_down"), {mtl::Arg::B(b.V), mtl::Arg::B(b.loh), mtl::Arg::B(b.inj[1 - cur_inj]), mtl::Arg::V(ea)},
           (nT * (LR + HC) + 255) / 256, 1, 256);
         PcGemmArgs g{nT, HC * N, LR, 0};
-        D(P_(b.lib, "gemm_hc_up_64_64_4"), {mtl::Arg::B(b.loh), mtl::Arg::B(b.WU), mtl::Arg::B(b.xnh), mtl::Arg::B(b.mixed),
+        // STRATA_PROMPT_HCUP=TM,TN (test tooling): the up GEMM's tile (prompt.metal: 64,64 64,32 32,64)
+        static const std::pair<int, int> hcu = [] {
+            int tm = 64, tn = 64;
+            if (const char* e = std::getenv("STRATA_PROMPT_HCUP")) std::sscanf(e, "%d,%d", &tm, &tn);
+            return std::make_pair(tm, tn);
+        }();
+        const std::string hcun = "gemm_hc_up_" + std::to_string(hcu.first) + "_" + std::to_string(hcu.second) + "_4";
+        D(P_(b.lib, hcun), {mtl::Arg::B(b.loh), mtl::Arg::B(b.WU), mtl::Arg::B(b.xnh), mtl::Arg::B(b.mixed),
                                            mtl::Arg::B(b.mixh), mtl::Arg::V(g), mtl::Arg::V(ea)},
-          HC * N / 64, (nT + 63) / 64, 128);
+          HC * N / hcu.second, (nT + hcu.first - 1) / hcu.first, 128);
         rot16(b.mixh, N);
         cur_inj = 1 - cur_inj;
     };
@@ -775,9 +782,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
         } else if (m1pair) {
-            // down: only IQ2_S (31.1 -> 27.5 ms) and IQ2_XS (27.2 -> 26.8) gain; IQ3_S / IQ3_XXS / IQ2_XXS were 1-1.5% slower
-            const bool ct = pc_ctab && (ed.type == ref::IQ2_S || ed.type == ref::IQ2_XS) && std::string(dn2.name) == "_32_32_64_4";
-            const std::string fn = std::string(ct ? "mm_down2pc_" : "mm_down2p_") + std::to_string(ed.type) + dn2.name;
+            // down: the constant grids with a K-128 step for IQ3_S (26.5 -> 24.9 ms a layer at T 4096), IQ2_S (27.5 -> 25.0) and IQ2_XS
+            // (26.8 -> 24.8); IQ3_XXS / IQ2_XXS keep the threadgroup table at K 64 (the K-128 step: no gain / 4% slower)
+            const bool k128 = pc_ctab && (ed.type == ref::IQ3_S || ed.type == ref::IQ2_S || ed.type == ref::IQ2_XS) &&
+                              std::string(dn2.name) == "_32_32_64_4";
+            const bool ct = k128;
+            const std::string dtile = k128 ? std::string("_32_32_128_4") : std::string(dn2.name);
+            const std::string fn = std::string(ct ? "mm_down2pc_" : "mm_down2p_") + std::to_string(ed.type) + dtile;
             dn.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn + "#ct") : P_(b.lib, fn);
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
