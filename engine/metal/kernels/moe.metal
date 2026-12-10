@@ -440,7 +440,7 @@ kernel void moe_combine(device const float* ye [[buffer(0)]], device float* y [[
 #define GU(F, L, R, S) template [[host_name("moe_gu_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_gu<F, L, R, S>) moe_gu<F, L, R, S>;
 #define DN(F, L, R, S) template [[host_name("moe_down_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down<F, L, R, S>) moe_down<F, L, R, S>;
 #define GU_SET(F) GU(F, 32, 1, 4) GU(F, 32, 2, 4) GU(F, 32, 4, 4) GU(F, 32, 2, 2) GU(F, 32, 2, 8) GU(F, 32, 1, 8) \
-                  GU(F, 16, 1, 4) GU(F, 16, 2, 4) GU(F, 8, 1, 4) GU(F, 8, 2, 4) GU(F, 8, 1, 2)
+                  GU(F, 16, 1, 4) GU(F, 16, 2, 4) GU(F, 8, 1, 4) GU(F, 8, 2, 4) GU(F, 8, 1, 2) GU(F, 8, 1, 8) GU(F, 16, 1, 8)
 #define DN_SET(F) DN(F, 8, 1, 4) DN(F, 8, 2, 4) DN(F, 8, 4, 4) DN(F, 8, 1, 8) DN(F, 8, 2, 8) DN(F, 4, 1, 4) DN(F, 4, 2, 4) \
                   DN(F, 4, 4, 4) DN(F, 16, 1, 4) DN(F, 16, 2, 4) DN(F, 32, 1, 4) DN(F, 2, 2, 4)
 GU_SET(T_Q2_0)
@@ -606,7 +606,7 @@ DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 // the i-quant experts on the fp16 path (an M1's GSQ-RCO / UD-IQ layers: units.metal's Dec16 / X16 of IQ3_S and IQ3_XXS; the raw half
 // plane, x16_kind 0); the same tile shapes as Q2_0's so a tile screen finds every one
 #define GU16_SET(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 32, 4, 4) GU16(F, 32, 2, 2) GU16(F, 32, 2, 8) GU16(F, 32, 1, 8) \
-                    GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2)
+                    GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2) GU16(F, 8, 1, 8) GU16(F, 16, 1, 8)
 #define DN16_SET(F) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 8, 4, 4) DN16(F, 4, 1, 4) DN16(F, 4, 2, 4) DN16(F, 4, 4, 4) \
                     DN16(F, 8, 1, 8) DN16(F, 8, 2, 8) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4) DN16(F, 32, 1, 4) DN16(F, 2, 2, 4)
 GU16_SET(T_IQ3_S) GU16_SET(T_IQ3_XXS)

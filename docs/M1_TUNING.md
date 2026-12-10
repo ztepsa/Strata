@@ -118,6 +118,10 @@ needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MT
   parity better than qsa_flash's) 34.6 / 69.7 ms against 30.9 / 61.7 for `qsa_attn_l` + merge at pos 0 / 30K; blocks of
   2 / 4 / 8 chunks a threadgroup (fewer q loads and partials) 28.0 / 27.4 / 27.2 against 26.6 ms. The split kernel's
   parallelism wins: not traffic-bound. Also no gain: the HC up GEMM's tiles, the fp16 experts' wider tiles.
+- Decode expert tiles with 8 simdgroups (`STRATA_METAL_MOE_GU=8,1,8`, one table copy for 32 rows): each class alone 11% faster
+  (gate/up 5.99 -> 5.35 ms in KPROF), the whole 2-token window unchanged (31.49 -> 31.53 ms over 573 windows, twice).
+  As with the dense GEMV tiles: a class's time alone does not bound the window; finding what does needs the GPU's
+  counters (Metal System Trace), not another tile.
 - The wait after a window (`run_graph`: spin 20 ms, then block): a predicted sleep-then-spin was worse (a 2-token window's
   wall 32.7 -> 34.4 ms: a sleeping core slows the GPU's completion and the next encode), spinning the whole window
   (`STRATA_METAL_SPIN_MS=60`) 32.75 -> 32.45 ms (+0.5%, a core busy all the time): the default stays 20 ms. The ~1.3 ms of
