@@ -4113,6 +4113,10 @@ bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::Se
         if (!x->init(g, ss, g_shard1, MAXT, max_cells, err)) return false;
         window_register(w);
         if (!mtp_load_pending(x, err)) return false;
+        // Give the host code's unused device weight copies back now, not at the first window: until then a resident Mac
+        // held them (~13.5 GB) beside the window's own, and a 32 GB M1 Pro with --batch slots and the picture reader swapped
+        // 4-11 GB before its first request.  --batch: after window_init_slots (the slots bind their states there).
+        if (!x->streaming() && g_slot_cap == 0) resident_purge();
     }
     x->set_max_t(max_t);
     *n_vocab = x->vocab();
@@ -4157,7 +4161,9 @@ bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, co
     return ok;
 }
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
-    return ((Window*) w)->slots_init(slots, err);
+    if (!((Window*) w)->slots_init(slots, err)) return false;
+    if (!((Window*) w)->streaming()) resident_purge();   // the last step of a --batch start (window_init's note)
+    return true;
 }
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
     const double t0 = now_ms();

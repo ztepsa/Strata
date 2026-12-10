@@ -110,6 +110,19 @@ kernels (63K 447 -> 465, 111K 439 -> 465 tok/s; the chunk buffers ~2 GiB more); 
 5. **`--prefill 2048` beside batch slots** (the serve layer's prompt piece): the other slots pause ~5.5 s between a long
    prompt's pieces (4096: ~10 s; 1024: ~3 s), the reader 289 -> 261 tok/s beside 3 decoding slots.
 
+6. **The host weight copies given back at the end of the start** (`window_init` after the MTP layer; with `--batch`,
+   `window_init_slots`), not at the first window: until then a resident Mac held them (~13.5-13.8 GB) beside the window's
+   own. Without pictures the slot profiles just fit until their first request; with the picture reader (+1.15 GB) and the
+   conversation cache 4x64K and 2x128K swapped 4-11 GB before it (the memory watchdog stopped one). Now 9.0 / 8.3 GiB
+   free after the load. The lazy calls stay (a start that skips both).
+7. **Pictures** (the benchmark harness writes the run config's "vision" section: this package's `strata-vision --gpu`, unsloth's
+   `mmproj-F16.gguf`, max 1024 image tokens; the engine gets `--vision`). The reader is Strata's own Metal tower
+   (qwen3vl_merger, 27 layers): 951 MiB of GPU memory, ~1.15 GB footprint, ready in ~5 s, a 768 x 512 picture (386 tokens)
+   in ~2 s end to end; the first picture after a kernel change ~33 s (the M-RoPE shader variants compile once). Same token
+   count and greedy answer as llama.cpp's mtmd on the same picture; a borderline colour (PIL orange) named orange in 13 / 20
+   samples against llama.cpp's 18 / 20. Speed with the reader loaded: 64K 48.0 / 45.6 / 485, 128K 48.3 / 45.8 / 43.7 at 112K
+   (prefill 484 / 488), 256K 48.5 / 44.6 / 41.3 at 212K (463 / 448), needles 3/3, 3.0-5.7 GiB free at the lowest.
+
 Long contexts (one slot): decode 47.7 short, 45.0 at 63K, 42.9 at 111K, 41.6 at 212K; prefill 444 / 439 / 421 tok/s;
 needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MTP drafts only while one slot decodes.
 
