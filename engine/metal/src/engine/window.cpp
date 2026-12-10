@@ -1724,9 +1724,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the fp16 experts: a Q2_0 pack's (gate/up and down both Q2_0), and on an M1 the IQ3_S / IQ3_XXS gate/up and down of the
         // GSQ-RCO / UD-IQ sets (opt-in, below).  moe_gu16 writes h as float and as half, so its layer's down may
         // stay on the float path; a moe_down16 reads the half h only a moe_gu16 writes.
-        // opt-in (STRATA_METAL_F16_EXPERTS=1): on an M1 Pro, GSQ-RCO, the IQ3_S experts gain ~0.4 ms of a 33 ms window (~1%): the
+        // (first measured as opt-in: on an M1 Pro, GSQ-RCO, the IQ3_S experts gain ~0.4 ms of a 33 ms window (~1%): the
         // i-quant decode, not the products, bounds them, and the fp16 products round more
-        static const bool iq_f16 = std::getenv("STRATA_METAL_F16_EXPERTS") && std::string(std::getenv("STRATA_METAL_F16_EXPERTS")) == "1";
+        // the M1 default since 2026-12-10 (a 2-token window 31.94 -> 31.48 ms GPU, a 1-token one 23.50 -> 23.18; the dense GEMVs
+        // already take fp16 products): STRATA_METAL_F16_EXPERTS=0 / =1 decides
+        static const bool iq_f16 = [] {
+            const char* e = std::getenv("STRATA_METAL_F16_EXPERTS");
+            if (e && *e) return std::string(e) != "0";
+            return g_apple7;
+        }();
         const bool f16l = f16_enc_ && !stream_ && !had_gu(l) && !had_dn(l);
         const bool q2p = tg_.type == ref::Q2_0 && dq2;
         const bool iq16g = iq_f16 && g_apple7 && (tg_.type == ref::IQ3_S || tg_.type == ref::IQ3_XXS);
