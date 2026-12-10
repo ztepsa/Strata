@@ -404,7 +404,9 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
 // staged (decoded) once for both.  The plan is mm_scan's: tile t = (e, eoff[e] + k TM); an even k leads a pair and also does
 // tile t + 1 when that is the same expert's, an odd k returns at once.  Each output row's sums are mm_gu2's / mm_down2's
 // (the same K order).  No arena slots (a resident model).  buffers 5, 6: eoff, meta (meta[0] = the tile count).
-template <int F, int TM, int TN, int TK, int SG>
+// CT: the grids from constant memory (function constant 23, QUANT_CTAB, set by the host) and no threadgroup table: the
+// footprint an M1 core shares (IQ2_S's table is 8.3 KB)
+template <int F, int TM, int TN, int TK, int SG, bool CT = false>
 kernel void mm_gu2p(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                     device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
                     device const uint* eoff [[buffer(5)]], device const uint* meta [[buffer(6)]],
@@ -420,7 +422,7 @@ kernel void mm_gu2p(device const uchar* W [[buffer(0)]], device const half* XS [
     threadgroup half* wg = wgu;
     threadgroup half* wu = wgu + TN * TK;
     threadgroup float* ot = OT_IN_W ? (threadgroup float*) wgu : ot_own;
-    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup uint tab[CT ? 1 : fmt<F>::TAB];
     load_tab<F>(tab, tid, NTH);
     const int f0 = int(tg.x) * TN;
     device const uchar* E = W + ulong(e) * a.gu_stride;
@@ -469,7 +471,7 @@ kernel void mm_gu2p(device const uchar* W [[buffer(0)]], device const half* XS [
 #undef MMGU2P_OUT
 }
 
-template <int F, int TM, int TN, int TK, int SG>
+template <int F, int TM, int TN, int TK, int SG, bool CT = false>
 kernel void mm_down2p(device const uchar* W [[buffer(0)]], device const half* HS [[buffer(1)]],
                       device float* YE [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
                       device const uint* eoff [[buffer(5)]], device const uint* meta [[buffer(6)]],
@@ -480,7 +482,7 @@ kernel void mm_down2p(device const uchar* W [[buffer(0)]], device const half* HS
     const bool two = tg.y + 1 < meta[0] && tiles[tg.y + 1].x == e;
     constexpr int NTH = SG * 32;
     threadgroup half wd[TN * TK];
-    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup uint tab[CT ? 1 : fmt<F>::TAB];
     load_tab<F>(tab, tid, NTH);
     const int d0 = int(tg.x) * TN;
     device const uchar* w0 = W + ulong(e) * a.d_stride + a.down_off + ulong(d0) * a.d_row;
@@ -512,6 +514,8 @@ kernel void mm_down2p(device const uchar* W [[buffer(0)]], device const half* HS
 
 #define MMGU2P(F, M, N, K, S) template [[host_name("mm_gu2p_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2p<F, M, N, K, S>) mm_gu2p<F, M, N, K, S>;
 #define MMDN2P(F, M, N, K, S) template [[host_name("mm_down2p_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2p<F, M, N, K, S>) mm_down2p<F, M, N, K, S>;
+#define MMGU2PC(F, M, N, K, S) template [[host_name("mm_gu2pc_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2p<F, M, N, K, S, true>) mm_gu2p<F, M, N, K, S, true>;
+#define MMDN2PC(F, M, N, K, S) template [[host_name("mm_down2pc_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2p<F, M, N, K, S, true>) mm_down2p<F, M, N, K, S, true>;
 
 #define MMGU2_(F, M, N, K, S) template [[host_name("mm_gu2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2<F, M, N, K, S>) mm_gu2<F, M, N, K, S>;
 #define MMDN2_(F, M, N, K, S) template [[host_name("mm_down2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2<F, M, N, K, S>) mm_down2<F, M, N, K, S>;
@@ -547,6 +551,11 @@ MM_DN2_IQK(T_IQ3_XXS) MM_DN2_IQK(T_IQ2_XXS) MM_DN2_IQK(T_IQ2_XS) MM_DN2_IQK(T_IQ
 #define MM2P_IQ_DN(F) MMDN2P(F, 32, 32, 64, 4) MMDN2P(F, 32, 32, 32, 2)
 MM2P_IQ(T_IQ3_S) MM2P_IQ(T_IQ3_XXS) MM2P_IQ(T_IQ2_S) MM2P_IQ(T_IQ2_XS) MM2P_IQ(T_IQ2_XXS) MM2P_IQ(T_IQ1_M)
 MM2P_IQ_DN(T_IQ3_XXS) MM2P_IQ_DN(T_IQ2_XXS) MM2P_IQ_DN(T_IQ2_XS) MM2P_IQ_DN(T_IQ2_S)
+// the constant-table variants (the host sets function constant 23 with them)
+#define MM2PC_IQ(F) MMGU2PC(F, 32, 32, 64, 4) MMDN2PC(F, 32, 32, 64, 4)
+#define MM2PC_GU(F) MMGU2PC(F, 32, 32, 64, 4)
+#define MM2PC_DN(F) MMDN2PC(F, 32, 32, 64, 4)
+MM2PC_IQ(T_IQ3_XXS) MM2PC_IQ(T_IQ2_XXS) MM2PC_IQ(T_IQ2_XS) MM2PC_IQ(T_IQ2_S) MM2PC_GU(T_IQ3_S)
 MM_GU2_SET(T_NVFP4) MM_DN2_SET(T_NVFP4)
 #ifdef STRATA_KQ_DOWN   // (see moe.metal)
 #define MM_DN2_KQ(F) MMDN2(F, 16, 16, 128, 2) MMDN2(F, 16, 32, 128, 2) MMDN2(F, 32, 32, 128, 2) MMDN2(F, 16, 32, 128, 4)
@@ -558,6 +567,7 @@ MMDN2(T_IQ3_S, 16, 64, 16, 2) MMDN2(T_IQ3_S, 16, 64, 32, 2) MMDN2(T_IQ3_S, 16, 3
 MM_DN2_IQT(T_IQ3_S)
 MM_DN2_IQK(T_IQ3_S)
 MM2P_IQ_DN(T_IQ3_S)
+MM2PC_DN(T_IQ3_S)
 #endif
 // IQ4_XS (UNIT 32): the K chunk must be >= 32
 MMGU2(T_IQ4_XS, 16, 64, 32, 2) MMGU2(T_IQ4_XS, 16, 64, 64, 2) MMGU2(T_IQ4_XS, 32, 64, 32, 2) MMGU2(T_IQ4_XS, 16, 32, 32, 2)

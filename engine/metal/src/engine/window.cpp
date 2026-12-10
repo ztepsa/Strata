@@ -1329,12 +1329,22 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     // STRATA_METAL_GRDR=R (1..4; 0: gr_down_q8_8_8)
     static const int grdr = [] { const char* e = std::getenv("STRATA_METAL_GRDR"); return e ? std::atoi(e) : 0; }();
     const bool rr = q8 && !injf && !hcld && grdr >= 1 && grdr <= 4;
-    const std::string dns = rr ? "gr_downr_q8_" + std::to_string(grdr) : std::string(dn);
+    // STRATA_METAL_GRD=SG,KS (test tooling): gr_down_q8's tile (gr.metal GRD: 8,8 8,4 4,4 4,2 16,16 16,8): SG simdgroups split a
+    // row's units KS ways, SG / KS rows a threadgroup
+    static const std::pair<int, int> grd = [] {
+        int sg = 8, ks = 8;
+        if (const char* e = std::getenv("STRATA_METAL_GRD")) std::sscanf(e, "%d,%d", &sg, &ks);
+        return std::make_pair(sg, ks);
+    }();
+    const bool gt = q8 && !injf && !hcld && !rr && !(grd.first == 8 && grd.second == 8);
+    const int grd_rs = grd.first / grd.second;
+    const std::string dns = rr ? "gr_downr_q8_" + std::to_string(grdr)
+                          : gt ? "gr_down_q8_" + std::to_string(grd.first) + "_" + std::to_string(grd.second) : std::string(dn);
     d2.p = P(lib_, dns, mtl::Constants().i(1, ntok), dns + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = rr ? (LR + HC + grdr - 1) / grdr : LR + HC;
-    d2.tg[0] = 256;
+    d2.grid[0] = rr ? (LR + HC + grdr - 1) / grdr : gt ? (LR + HC + grd_rs - 1) / grd_rs : LR + HC;
+    d2.tg[0] = gt ? 32 * grd.first : 256;
     push(ds, d2);
     mtl::Dispatch d3;
     const char* up = q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
