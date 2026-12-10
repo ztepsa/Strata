@@ -151,9 +151,18 @@ static inline void stage_w(device const uchar* w0, uint row_bytes, int k0, threa
         float wv[UNIT];
         int p0, p1;
         DW<F>::run(w0 + ulong(r) * row_bytes, k0 / UNIT + uu, k0, wv, p0, p1, tab);
-        for (int j = 0; j < H; ++j) {
-            dst[r * TK + p0 + j] = half(wv[j]);
-            dst[r * TK + p1 + j] = half(wv[H + j]);
+        if (H % 4 == 0 && ((r * TK + p0) & 3) == 0 && ((r * TK + p1) & 3) == 0) {   // 4-wide stores (the same halves)
+            threadgroup half4* d0 = (threadgroup half4*) (dst + r * TK + p0);
+            threadgroup half4* d1 = (threadgroup half4*) (dst + r * TK + p1);
+            for (int j = 0; j < H / 4; ++j) {
+                d0[j] = half4(wv[4 * j], wv[4 * j + 1], wv[4 * j + 2], wv[4 * j + 3]);
+                d1[j] = half4(wv[H + 4 * j], wv[H + 4 * j + 1], wv[H + 4 * j + 2], wv[H + 4 * j + 3]);
+            }
+        } else {
+            for (int j = 0; j < H; ++j) {
+                dst[r * TK + p0 + j] = half(wv[j]);
+                dst[r * TK + p1 + j] = half(wv[H + j]);
+            }
         }
     }
 }
