@@ -14,7 +14,7 @@ changes, the engine's own `STRATA_METAL_PROFILE=1` mean GPU time per 2-token dec
 |---|---:|---:|---:|---|
 | released engine 0.1.77 (GSQ not offered; with the kernels below, streaming) | 30.0 tok/s | 29.2 | 253 tok/s | 3/3 |
 | this branch, decode work only (2026-12-09) | 45.2 | 42.0 | 270 | 3/3 |
-| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5 and the Latin draft head, below) | **48.2** | **45.2** | **447** | 3/3 |
+| **this branch** (2026-12-10; the profile adds `spec_min_p` 0.5, the Latin draft head and 4096-row prompt chunks, below) | **48.2** | **45.3** | **465** | 3/3 |
 | llama.cpp `0a59041a3`, same file, MTP 2 drafts | 34.0 | 33.8 | 250 | 3/3 |
 
 2-token decode window, GPU ms: 46.0 (released, streaming) -> 46 (resident) -> 36.5 (fp16 path) -> 35.4 (CTAB off) ->
@@ -67,7 +67,9 @@ GPU's peak), attention 7%, the DeltaNet scan 4%. Now 4.4 s, prefill at 63.5K 270
    GPU); the draft layer attends to the 2051 cells up to its own, so rows before `pos0 + n - 2051 - 16` are skipped.
    `STRATA_METAL_MTP_PREFILL_ALL=1`: every row. `STRATA_METAL_PROMPT_TIMES=1` prints a chunk's host / wall / GPU times.
 
-Measured and not taken (prompt): 4096-row chunks (no gain), TM 64 tiles (1.46x padding: slower), the M5's ragged
+4096-row chunks (`STRATA_METAL_PROMPT_CHUNK=4096`): no gain with the first tiles, +4-6% with the paired / constant-table expert
+kernels (63K 447 -> 465, 111K 439 -> 465 tok/s; the chunk buffers ~2 GiB more); 6144 / 8192 no better. Measured and not taken
+(prompt): TM 64 tiles (1.46x padding: slower), the M5's ragged
 `mm_gu6` / `mm_down6` (they decode straight into the M5's register layout: wrong on an M1), the two-dispatch HC read
 (`gr2.metal`, slower on the M1).
 
