@@ -116,7 +116,9 @@ static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn
 // STRATA_METAL_GDN_FUSE=0 keeps the separate ones.
 static bool gdn_fused_inputs(const std::string& device) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GDN_FUSE"); return e && std::string(e) == "0"; }();
-    return !off && device.rfind("Apple M5", 0) == 0;
+    // =1 forces it on any chip (A/B on the M1)
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_GDN_FUSE"); return e && std::string(e) == "1"; }();
+    return on || (!off && device.rfind("Apple M5", 0) == 0);
 }
 
 namespace {
