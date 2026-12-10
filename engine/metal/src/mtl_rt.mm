@@ -675,10 +675,12 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         [enc endEncoding];
         [cb commit];
         impl_->touch();
+        // STRATA_METAL_SPIN_MS (A/B): how long the wait spins before it blocks (default 20; an M1's windows take 24-33 ms)
+        static const double spin_s = [] { const char* e = std::getenv("STRATA_METAL_SPIN_MS"); return (e ? std::atof(e) : 20.0) * 1e-3; }();
         if (spin) {
             const auto t0 = std::chrono::steady_clock::now();
             while (cb.status < MTLCommandBufferStatusCompleted &&
-                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < spin_s) {}
         }
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {

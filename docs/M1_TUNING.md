@@ -118,6 +118,10 @@ needles 3/3 at each size. Draft rows on Metal batch windows stay off (#5674): MT
   parity better than qsa_flash's) 34.6 / 69.7 ms against 30.9 / 61.7 for `qsa_attn_l` + merge at pos 0 / 30K; blocks of
   2 / 4 / 8 chunks a threadgroup (fewer q loads and partials) 28.0 / 27.4 / 27.2 against 26.6 ms. The split kernel's
   parallelism wins: not traffic-bound. Also no gain: the HC up GEMM's tiles, the fp16 experts' wider tiles.
+- The wait after a window (`run_graph`: spin 20 ms, then block): a predicted sleep-then-spin was worse (a 2-token window's
+  wall 32.7 -> 34.4 ms: a sleeping core slows the GPU's completion and the next encode), spinning the whole window
+  (`STRATA_METAL_SPIN_MS=60`) 32.75 -> 32.45 ms (+0.5%, a core busy all the time): the default stays 20 ms. The ~1.3 ms of
+  wall over GPU a window is the submit and the completion, not the wake.
 - `presence_penalty`: the server's model-card 1.5 applies only to a request that names no sampling at all (xbench names
   temperature / top_p / top_k, so the speed numbers run without it); an agent runtime that names none pays it in drafts.
 - At 63K a decode window costs ~2 ms more than a short one, all in QSA: `qsa_score` 0.79, `qsa_topk` 0.63, `qsa_attn_l`
