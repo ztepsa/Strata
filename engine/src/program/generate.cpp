@@ -5450,6 +5450,16 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+#if defined(STRATA_GPU_METAL)
+    // The Metal decode window keeps every sequence's K/V and indexer rows in its own buffers and binds the sessions' QSA states
+    // to them (window.cpp bind_session / slots_init); the sessions' own pools were carved at --max-context and never read
+    // (session_zero: "the session's own device buffers are not read there"): ~22 KB a token and sequence (fp16 K/V, pooled rows).
+    // STRATA_METAL_CORE_KV=1 carves them as before.  (Not with --loop-adapter: its extra QSA slots are the window's own.)
+    {
+        const char* ck = std::getenv("STRATA_METAL_CORE_KV");
+        strata::core::qsa_set_kv_external(!(ck != nullptr && ck[0] == '1') && o.loop_adapter.empty());
+    }
+#endif
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");

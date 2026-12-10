@@ -1420,7 +1420,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok)), x16k("gdn_step#" + std::to_string(ntok)));
         const int hp = hp_;
         if (rows_) {   // each row is a different sequence: its own state, parity and conv history (rinfo_), one grid row each
-            d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, 1).b(31, true), "gdn_step#rows");
+            d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, 1).b(31, true)), x16k("gdn_step#rows"));   // (the half plane too: f16 rows)
             GdnArgs ar{G_HK, G_HV, G_CONV, 1u, eps_, fuse_ ? (uint32_t) (MAXT * G_ZV) : 0u};
             d.args = {mtl::Arg::B(gstBig_[(size_t) gi]), mtl::Arg::B(hbBig_[(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
                       mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
@@ -1532,7 +1532,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, at);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch m;
-        m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
+        m.p = rw ? P(lqsa_, "qsa_merge", x16c(rc), x16k("qsa_merge#rows")) : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
         QsaArgs am = a;
         am.n_tok = MAXT;   // the plane stride
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
@@ -1952,7 +1952,15 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (!stream_) resident_purge();
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
-    f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
+    // the batch slots' windows (one row a sequence) on the fp16 path too, on an M1: their writers of x (gr_up, gdn_step#rows,
+    // qsa_merge#rows, swiglu_prep, xprep) write the half planes.  2 greedy requests together answer exactly as each alone
+    // (the single path is fp16; the float rows drifted), 21-23 -> 25-29 tok/s each.  STRATA_METAL_F16_ROWS=0 / =1 decides
+    static const bool f16_rows = [] {
+        const char* e = std::getenv("STRATA_METAL_F16_ROWS");
+        if (e && *e) return std::string(e) != "0";
+        return g_apple7;
+    }();
+    f16_enc_ = metal_f16() && head && !stream_ && (!rows_ || f16_rows);   // decode windows of one resident sequence: not the prompt's,
                                                             // not streaming, not batch slots
     cuts_ = stream_ ? &cw.cuts : nullptr;
     cut_l_ = stream_ && lp_ ? &cw.cut_l : nullptr;
@@ -2621,6 +2629,9 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
     if (real) o.ple_hist.assign(ple_hist_.size(), 0.0f);
 }
 
+static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,
+                     const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
+                     int64_t cells);
 bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (!sets_.empty()) return true;   // (asked once)
     if (cx_ == nullptr) { err = "metal window: slots before the window is up"; return false; }
@@ -2640,6 +2651,13 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
         for (auto* vec : {&x->gst, &x->gh0, &x->gh1, &x->kq, &x->vq, &x->ksc, &x->vsc, &x->tail, &x->dead, &x->pooled})
             for (const auto& bf : *vec) bytes += bf.bytes;
         set_of_ss_[slots[b]] = (int) b + 1;
+        // the slot session's QSA states point at this set's own buffers, as bind_session does for the main session (each set
+        // keeps its memory: activate swaps the handles, not the bytes).  The core then carves no pools of its own
+        // (qsa_set_kv_external), and a parked slot reads its real K/V
+        if (slots[b] != nullptr && slots[b]->qsa_states != nullptr && slots[b]->qsa_alloc == (int64_t) (G_NL / G_QI) && slots[b]->qsa_ord0 == 0)
+            for (int64_t j = 0; j < slots[b]->qsa_alloc; ++j)
+                bind_qsa(slots[b]->qsa_states[(size_t) j], x->kq[(size_t) j], x->vq[(size_t) j], x->ksc[(size_t) j], x->vsc[(size_t) j],
+                         &x->pooled[(size_t) j], &x->tail[(size_t) j], &x->dead[(size_t) j], max_cells_);
         v.push_back(std::move(x));
     }
     sets_ = std::move(v);

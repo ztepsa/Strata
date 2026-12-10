@@ -317,6 +317,10 @@ uint64_t qsa_kv_host_bytes();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
+/// The K/V pools and the indexer's pooled rows live outside the session (the Metal decode window keeps its own and binds the
+/// states to them): qsa_state_bytes / qsa_state_init carve neither for the main layers (the drafter's ring keeps its own).
+void qsa_set_kv_external(bool enabled);
+bool qsa_kv_external();
 /// INT8 K/V through the Hadamard rotation (off by default: STRATA_KV_ROT=1)
 void qsa_set_kv_int8_rotate(bool enabled);
 bool qsa_kv_int8();
