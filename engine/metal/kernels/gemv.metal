@@ -190,9 +190,9 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
                    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup uint tab[Tab16<F>::N];   // the fp16 decoders' table (units.metal Tab16: IQ3 grids as halves)
     threadgroup float red[KS > 1 ? KS * RS * RG * NR * GEMV_MAXT : 1];
-    load_tab<F>(tab, tid, SG * 32);
+    Tab16<F>::load(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int ks = sg / RS, rs = sg % RS;
     const int li = lane % LPR;
