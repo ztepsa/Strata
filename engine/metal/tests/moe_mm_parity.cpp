@@ -36,7 +36,7 @@ float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, T = 256, TM = 16, TN = 64, TK = 64, SG = 2, DTN = -1, DTK = -1, DSG = -1;
     bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false, tile_given = false;
-    bool m8_tail = false;
+    bool m8_tail = false, quad = false;
     int MS = 1, NE_ARG = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
         else if (a == "--ne") NE_ARG = std::atoi(argv[++i]);   // experts (Qwen4: 256; default 512 bench / 64 parity)
         else if (a == "--v2") v2 = true;
         else if (a == "--m8-tail") m8_tail = v2 = true;
+        else if (a == "--quad") quad = v2 = true;   // mm_gu2q / mm_down2q: up to four tiles of an expert a threadgroup, as an M1 runs the i-quants
         else if (a == "--v3") v2 = v3 = true;   // v2's gather + the register-operand GEMMs (TN per simdgroup)
         else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }   // mm_gu4 with MS 16-row subtiles
         else if (a == "--v6") { v2 = v3 = true; v6 = true; MS = std::atoi(argv[++i]); }   // mm_gu6 / mm_down6 / mm_scan6: groups of MS 16-row subtiles
@@ -60,6 +61,8 @@ int main(int argc, char** argv) {
     // v1 (mm_gu / mm_down) is the first-generation test kernel: the engine only ever dispatches mm_gu2 / mm_gu3 (window.cpp, prompt_chain.inc).
     // It has no IQ4_XS gate/up, so that type runs the v2 path here instead of failing at the pipeline lookup.
     if (!v2 && gu == ref::IQ4_XS) { v2 = true; std::printf("note: IQ4_XS gate/up has no v1 kernel (the engine does not use v1): running v2\n"); }
+    const bool gct = quad && gu != ref::IQ1_M, dct = quad && (dn == ref::IQ3_S || dn == ref::IQ2_S || dn == ref::IQ2_XS);   // the constant grids (prompt_chain.inc m1q)
+    if (quad) { TM = 32; TN = 32; TK = 64; SG = 4; DTN = 32; DTK = dct ? 128 : 64; DSG = 4; tile_given = true; }
     if (v4) TM = 16 * MS;   // the plan's tile height; mm_gu4's name carries MS instead
     if (v6) TM = 16;   // ragged tiles: the padding is 16 rows, the group size is MS
     // plain --v2 without --tile: the tile the engine picks for these two types, so this run covers what the engine
@@ -151,8 +154,10 @@ int main(int argc, char** argv) {
                       : v4 ? cx.pipeline(lib, "mm_gu4_" + std::to_string(gu) + "_" + std::to_string(MS) + tl.substr(tl.find('_')),
                                          mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0))
                       : v3 ? cx.pipeline(lib, "mm_gu3_" + std::to_string(gu) + "_" + tl, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr))
+                      : quad ? cx.pipeline(lib, (gct ? "mm_gu2qc_" : "mm_gu2q_") + std::to_string(gu) + "_" + tl, gct ? mtl::Constants().b(23, true) : mtl::Constants())
                            : cx.pipeline(lib, (v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl, probe),
                   pdn = v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
+                      : quad ? cx.pipeline(lib, (dct ? "mm_down2qc_" : "mm_down2q_") + std::to_string(dn) + "_" + dtl, dct ? mtl::Constants().b(23, true) : mtl::Constants())
                            : cx.pipeline(lib, (v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl), tail),
                   pgat = cx.pipeline(lib, "mm_gather");
     // the two grids mm_scan publishes for the GEMMs of one layer: the tile's TN (and, for v3, its SG) decides them
@@ -179,10 +184,12 @@ int main(int argc, char** argv) {
             mtl::Dispatch g; g.p = &pgu;
             if (v2 || v3) g.args = {mtl::Arg::B(W), mtl::Arg::B(XS), mtl::Arg::B(HS), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
             else g.args = {mtl::Arg::B(W), mtl::Arg::B(x), mtl::Arg::B(H), mtl::Arg::B(stok), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
+            if (quad) { g.args.push_back(mtl::Arg::B(eoff)); g.args.push_back(mtl::Arg::B(meta)); }
             g.grid[0] = N_FF / (v3 ? TN * SG : TN); g.grid[1] = meta.as<uint32_t>()[0]; g.tg[0] = 32 * SG;
             if (v6 && V7GU) { g.grid[0] = N_FF / V7GU; g.tg[0] = 32 * MS; }
             ds.push_back(g);
             mtl::Dispatch d; d.p = &pdn; d.args = {mtl::Arg::B(W), mtl::Arg::B(v2 || v3 ? HS : H), mtl::Arg::B(YE), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
+            if (quad) { d.args.push_back(mtl::Arg::B(eoff)); d.args.push_back(mtl::Arg::B(meta)); }
             d.grid[0] = N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN); d.grid[1] = meta.as<uint32_t>()[0]; d.tg[0] = 32 * ((v2 || v3) ? DSG : SG);
             if (v6 && V7DN) { d.grid[0] = N_EMBD / V7DN; d.tg[0] = 32 * MS; }
             ds.push_back(d);

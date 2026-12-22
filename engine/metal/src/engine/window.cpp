@@ -99,7 +99,7 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     }();
     if (!forced.empty()) return forced.c_str();
     if (device == "Apple M4") return "gdn_scanr_4_8";
-    if (device == "Apple M1 Ultra") return "gdn_scanr_4_8";
+    if (device.rfind("Apple M1", 0) == 0) return "gdn_scanr_4_8";   // M1 Pro, 2K-row chunks: 277 -> 221 ms a chunk (4_4 227, 4_2 271)
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
 }
@@ -116,6 +116,10 @@ static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn
         // mm_bench on M1 Ultra: 64_32_2 hits 14.38 TFLOP/s (vs 64_64_4 13.97) and doubles grid occupancy for narrow N (hc_down N=260, K=8192)
         if (Nn >= 128 && Nn <= 512 && K >= 2048) { tm = 64; tn = 32; sg = 2; }
         else if (Nn >= 2048) { tm = 64; tn = 32; sg = 2; }
+    } else if (device.rfind("Apple M1", 0) == 0) {
+        // the other M1s: the hyper-connection read's narrow output (260 columns; 64 x 64 computes 320) on 128 x 32 tiles: 247 -> 211 ms a
+        // 2K-row chunk on an M1 Pro.  The wide shapes keep 64 x 64 there (128 x 64 and 64 x 128 were 15-25% slower)
+        if (Nn > 64 && Nn < 512 && Nn % 64 != 0) { tm = 128; tn = 32; }
     }
 }
 // The four GDN input projections (qkv, z, alpha, beta) as ONE GEMM with a 16480 float output row (M5 family: 3.09 -> 2.87 ms a layer at
@@ -304,6 +308,7 @@ struct PromptBufs {
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     bool v6tg = false;           // ragged expert tiles for M1-M4 (!k4): threadgroup-staged weights shared across ms 16-row subtiles
+    bool m1q = false;            // an M1 (Apple7) with i-quant experts: 32-row tiles, up to four a threadgroup (mm_gu2q / mm_down2q)
     int ms = 1;
     int v7gu = 0, v7dn = 0;      // Q6_K experts: mm_gu7 / mm_down7 row-split tiles of this width (0 = v6's kernel)
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
