@@ -192,12 +192,17 @@ struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
 // the threadgroup copy's values, 3-7% faster on the M5 Max; STRATA_METAL_CTAB=0 turns it off
+// An M1-family GPU (MTLGPUFamilyApple7, not Apple8), set by Window::init.  Its defaults were measured on an M1 Pro (32 GB, GSQ-RCO
+// IQ3_XXS Qwen4-35B-A3B resident, --spec 2: docs/M1_TUNING.md); an env variable still decides when it is set
+bool g_apple7 = false;
 bool metal_ctab() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_METAL_CTAB");
-        return !(e && std::string(e) == "0");
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_METAL_CTAB");
+    if (e && *e) return std::string(e) != "0";
+    return !g_apple7;   // an M1: the threadgroup copy is faster (35.4 against 36.5 ms a window)
+}
+// the i-quant expert types of the GSQ-RCO / UD-IQ packs
+bool iq_expert_type(int t) {
+    return t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M;
 }
 // STRATA_METAL_F16=1: use gemv16 for eligible dense GEMVs in decode windows and, unless
 // STRATA_METAL_MTP_F16=0, the MTP drafter. The writers also prepare half planes (function constant 25); gemv16 decodes
@@ -1224,7 +1229,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
     }
     stream_ = ExpertStream::wanted(f_, *cx_);
-    g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
+    g_apple7 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
+    // an M1 takes the fp16 decode windows for any resident pack with i-quant experts (46.0 -> 36.5 ms a 2-token window)
+    const auto* gate0 = f_.find("blk.0.ffn_gate_exps.weight");
+    g_f16_auto = f16_auto_for(f_.path, stream_) || (g_apple7 && !stream_ && gate0 != nullptr && iq_expert_type(gate0->type));   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1293,7 +1301,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_));
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, g_apple7));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
@@ -2212,7 +2220,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rows_) {   // batch slots: single-row-per-slot (self-commit) OR grouped multi-row-per-slot (verify, commit=0)
             const bool grp = rows_multi_;
             d.p = grp ? P(lgdn_, "gdn_step", mtl::Constants().i(2, 1).b(31, true).b(34, true), "gdn_step#grp")
-                      : P(lgdn_, "gdn_step", mtl::Constants().i(2, 1).b(31, true), "gdn_step#rows");
+                      : P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, 1).b(31, true)), x16k("gdn_step#rows"));
             GdnArgs ar{G_HK, G_HV, G_CONV, grp ? 0u : 1u, eps_, fuse_ ? (uint32_t) (MAXT * G_ZV) : 0u};
             d.args = {mtl::Arg::B(gstBig_[(size_t) gi]), mtl::Arg::B(hbBig_[(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
                       mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
@@ -2342,7 +2350,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
         mtl::Dispatch at;
-        at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
+        // an M1: qsa_attn_l (4 threads a cell in the scores).  STRATA_METAL_QSA_L=0: qsa_attn
+        static const bool qsa_l = g_apple7 && !(std::getenv("STRATA_METAL_QSA_L") && std::string(std::getenv("STRATA_METAL_QSA_L")) == "0");
+        const char* qan = qsa_l ? "qsa_attn_l" : "qsa_attn";
+        at.p = rw ? P(lqsa_, qan, rc, std::string(qan) + "#rows") : P(lqsa_, qan, {}, qan);
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(KQ), mtl::Arg::B(VQ), mtl::Arg::B(KS),
                    mtl::Arg::B(VS), mtl::Arg::B(qids_), mtl::Arg::B(part_), mtl::Arg::V(a)};
         if (rw) at.args.push_back(mtl::Arg::B(rinfo_));
@@ -2353,7 +2364,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, at);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch m;
-        m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
+        m.p = rw ? P(lqsa_, "qsa_merge", x16c(rc), x16k("qsa_merge#rows")) : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
         QsaArgs am = a;
         am.n_tok = MAXT;   // the plane stride
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
@@ -2544,6 +2555,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (m4 && tg_.type == ref::Q6_K) { gl = 16; gr = 1; gs = 4; }
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0 || td.type == ref::Q6_K)) ? 1 : 2;
+        // an M1: the i-quant experts' gate/up 8 lanes a row and down 8,2 (GSQ-RCO: 35.4 -> 32.1 ms a 2-token window; 32,2,4 52.6)
+        if (g_apple7 && !tq_ && iq_expert_type(tg_.type)) gl = 8;
+        if (g_apple7 && iq_expert_type(td.type)) { dl = 8; dr = 2; }
         bool gu_user_ov = false, dn_user_ov = false;
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
@@ -2558,13 +2572,23 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
         const bool mq6 = f16_enc_ && !stream_ && tg_.type == ref::Q6_K && td.type == ref::Q6_K && !had_gu(l) && !had_dn(l);
-        const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6;
+        // the fp16 experts: a Q2_0 pack's, and on an M1 the IQ3_S / IQ3_XXS gate/up and down (docs/M1_TUNING.md).  moe_gu16 writes h as
+        // float and as half, so its layer's down may stay on the float path; moe_down16 reads the half h only moe_gu16 writes.
+        // STRATA_METAL_F16_EXPERTS=0 keeps an M1's on the float path
+        static const bool iq_f16 = g_apple7 && !(std::getenv("STRATA_METAL_F16_EXPERTS") && std::string(std::getenv("STRATA_METAL_F16_EXPERTS")) == "0");
+        auto iq3 = [](int t) { return t == ref::IQ3_S || t == ref::IQ3_XXS; };
+        const bool f16l = f16_enc_ && !stream_ && !had_gu(l) && !had_dn(l);
+        const bool q2p = tg_.type == ref::Q2_0 && dq2;
+        const bool iq16g = iq_f16 && iq3(tg_.type) && gl == 8 && gr == 1 && gs == 4;    // (the tiles moe.metal instantiates)
+        const bool iq16d = iq_f16 && iq3(td.type) && dl == 8 && dr == 2 && ds_ == 4;
+        const bool m16 = (f16l && (q2p || iq16g)) || mq6;            // the gate/up
+        const bool m16d = (m16 && (q2p || iq16d)) || mq6;            // the down
         const bool kqp_dn_k = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         static const bool kqp_hprep_en = [] {
             const char* e = std::getenv("STRATA_KQP_METAL_HPREP");
             return !(e && e[0] == '0' && e[1] == '\0');
         }();
-        const bool use_hprep = kqp_metal_on_ && !m16 && kqp_hprep_en && kqp_dn_k &&
+        const bool use_hprep = kqp_metal_on_ && !m16d && kqp_hprep_en && kqp_dn_k &&
                                ((dl == 8 || dl == 4) && (dr == 1 || dr == 2 || dr == 4) && ds_ == 4);
         auto moe_sg_ty = [](int ty) {
             return ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q3_K || ty == ref::Q2_K ||
@@ -2572,7 +2596,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         };
         const bool use_gu_sg = kqp_metal_on_ && !m16 && !gu_user_ov && ntok >= 8 && gl == 32 && gr == 1 && gs == 4 &&
                                moe_sg_ty(tg_.type) && (NFF % 8 == 0);
-        const bool use_dn_sg = kqp_metal_on_ && !m16 && !dn_user_ov && ntok >= 8 && dl == 4 && dr == 2 && ds_ == 4 &&
+        const bool use_dn_sg = kqp_metal_on_ && !m16d && !dn_user_ov && ntok >= 8 && dl == 4 && dr == 2 && ds_ == 4 &&
                                (td.type == ref::IQ4_XS || td.type == ref::Q8_0 || (use_hprep && kqp_dn_k)) && (N % 64 == 0);
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
@@ -2659,7 +2683,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                                           : (std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" +
                                              std::to_string(gl) + "_" + std::to_string(gr) + "_" + std::to_string(gs));
         const std::string dnn = use_dn_sg ? ("moe_down_cold_" + std::to_string(td.type))
-                                          : (std::string(m16 ? "moe_down16_" : (use_hprep ? "moe_down_p_" : "moe_down_")) + std::to_string(dq2 ? 142 : td.type) + "_" +
+                                          : (std::string(m16d ? "moe_down16_" : (use_hprep ? "moe_down_p_" : "moe_down_")) + std::to_string(dq2 ? 142 : td.type) + "_" +
                                              std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_));
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
@@ -2672,8 +2696,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K: raw half plane 0; h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (mq6 ? 0 : (size_t) 2 * MAXT * N));
+        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K (moe_gu16_q6k) and the i-quants: raw half plane 0; h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (q2p ? (size_t) 2 * MAXT * N : 0));
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
@@ -2710,10 +2734,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, hp);
         }
         mtl::Dispatch dd;
-        dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = m16d ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(use_hprep ? hprep_ : h_), mtl::Arg::B(ye_),
                    mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(use_hprep ? hs16_ : h_)};
-        if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+        if (m16d) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
             for (int c = -1; c < 3; ++c)
                 dd.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->table()));
@@ -2924,7 +2948,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (!stream_) resident_purge();
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
-    f16_enc_ = metal_f16() && head && !rows_;   // decode head windows only; stream MoE kernels keep their FP32 path
+    // a batch window of one row a sequence takes the fp16 path too on an M1 (gdn_step#rows and qsa_merge#rows write the half planes):
+    // 2 greedy requests together then answer exactly as each alone.  STRATA_METAL_F16_ROWS=0: float rows
+    static const bool f16_rows = g_apple7 && !(std::getenv("STRATA_METAL_F16_ROWS") && std::string(std::getenv("STRATA_METAL_F16_ROWS")) == "0");
+    const bool rows16 = f16_rows && !stream_ && !rows_multi_ && Tn <= 8;
+    f16_enc_ = metal_f16() && head && (!rows_ || rows16);   // decode head windows only; stream MoE kernels keep their FP32 path
     static const bool split_env = [] {
         const char* e = std::getenv("STRATA_METAL_MOE_SPLIT");
         return !(e && std::string(e) == "0");

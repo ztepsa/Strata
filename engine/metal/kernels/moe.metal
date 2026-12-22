@@ -1057,6 +1057,9 @@ GU16(T_Q2_0, 32, 1, 8) GU16(T_Q2_0, 16, 1, 4) GU16(T_Q2_0, 16, 2, 4) GU16(T_Q2_0
 DN16(T_Q2_0R, 8, 1, 4) DN16(T_Q2_0R, 8, 2, 4) DN16(T_Q2_0R, 8, 4, 4) DN16(T_Q2_0R, 4, 1, 4) DN16(T_Q2_0R, 4, 2, 4)
 DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0R, 16, 1, 4) DN16(T_Q2_0R, 16, 2, 4)
 DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
+// the i-quant experts on the fp16 path, an M1's tiles (window.cpp iq16g / iq16d; the raw half plane, x16_kind 0)
+GU16(T_IQ3_S, 8, 1, 4) GU16(T_IQ3_XXS, 8, 1, 4)
+DN16(T_IQ3_S, 8, 2, 4) DN16(T_IQ3_XXS, 8, 2, 4)
 GU16Q6_(32, 1, 4) GU16Q6_(16, 1, 4) GU16Q6_(8, 1, 4) GU16Q6_(8, 1, 2) GU16Q6_(8, 2, 4) GU16Q6_(16, 2, 4) GU16Q6_(4, 1, 4) GU16Q6_(4, 2, 4)
 DN16Q6_(8, 1, 4) DN16Q6_(8, 2, 4) DN16Q6_(4, 1, 4) DN16Q6_(4, 2, 4) DN16Q6_(4, 1, 2) DN16Q6_(2, 1, 4) DN16Q6_(2, 2, 4) DN16Q6_(16, 1, 4)
 #endif   // STRATA_METAL_F16
