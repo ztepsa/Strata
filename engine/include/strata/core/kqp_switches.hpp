@@ -18,6 +18,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(STRATA_GPU_METAL)
+#include <sys/sysctl.h>
+#endif
 
 namespace strata::core {
 
@@ -31,13 +34,26 @@ inline bool kqp_env_set(const char* name) noexcept {
     return v != nullptr && v[0] != '\0';
 }
 
+#if defined(STRATA_GPU_METAL)
+/// An M1, M1 Pro, M1 Max or M1 Ultra ("machdep.cpu.brand_string").
+inline bool host_is_m1() noexcept {
+    static const bool m1 = [] {
+        char name[64] = {};
+        size_t len = sizeof name - 1;
+        return sysctlbyname("machdep.cpu.brand_string", name, &len, nullptr, 0) == 0 && std::strncmp(name, "Apple M1", 8) == 0;
+    }();
+    return m1;
+}
+#endif
+
 // ---- Apple Metal M-series kquant optimizations ----
 inline bool kqp_metal_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
-    // Out-of-the-box default ON for Apple Silicon (STRATA_KQP_METAL=0 explicitly disables).
+    // Out-of-the-box default ON for Apple Silicon (STRATA_KQP_METAL=0 explicitly disables), but for an M1: there it costs 1 GiB for no
+    // speed, one request or four (M1 Pro, GSQ-RCO IQ3_XXS), and the greedy answers move (its short-prompt windows compute in fp32 Q8_0).
     const char* v = std::getenv("STRATA_KQP_METAL");
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
-    return true;
+    return !host_is_m1();
 #else
     return kqp_env_on("STRATA_KQP_METAL");
 #endif
