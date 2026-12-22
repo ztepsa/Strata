@@ -3819,6 +3819,9 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
     if (real) o.ple_hist.assign(ple_hist_.size(), 0.0f);
 }
 
+static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,
+                     const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
+                     int64_t cells);
 bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (!sets_.empty()) return true;   // (asked once)
     if (cx_ == nullptr) { err = "metal window: slots before the window is up"; return false; }
@@ -3838,6 +3841,12 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
         for (auto* vec : {&x->gst, &x->gh0, &x->gh1, &x->kq, &x->vq, &x->ksc, &x->vsc, &x->tail, &x->dead, &x->pooled})
             for (const auto& bf : *vec) bytes += bf.bytes;
         set_of_ss_[slots[b]] = (int) b + 1;
+        // the slot session's QSA states point at this set's own buffers, as bind_session's do for the main session (each set keeps its
+        // memory: activate swaps the handles, not the bytes): the core carves no pools of its own (qsa_set_kv_external), and a parked
+        // slot saves its real K/V
+        if (slots[b] != nullptr && slots[b]->qsa_states != nullptr && slots[b]->qsa_alloc == (int64_t) (G_NL / G_QI) && slots[b]->qsa_ord0 == 0)
+            for (size_t j = 0; j < (size_t) slots[b]->qsa_alloc; ++j)
+                bind_qsa(slots[b]->qsa_states[j], x->kq[j], x->vq[j], x->ksc[j], x->vsc[j], &x->pooled[j], &x->tail[j], &x->dead[j], max_cells_);
         v.push_back(std::move(x));
     }
     sets_ = std::move(v);

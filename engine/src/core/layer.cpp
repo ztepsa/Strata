@@ -227,6 +227,9 @@ memory::KvFormat qsa_storage_format() {
         memory::KvFormat::Bf16 : memory::KvFormat::Fp16;
 }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
+static bool g_kv_external = false;
+void qsa_set_kv_external(bool enabled) { g_kv_external = enabled; }
+static bool kv_external(int64_t ring_cells) { return g_kv_external && ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 bool qsa_kv_int8_rotate() { return g_kv_int8_rot; }
@@ -1239,7 +1242,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                          bool external_kv_pool, bool with_page_table, bool external_idx_pool, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
-    const bool slot_vmm = !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
+    const bool ext = kv_external(ring_cells);   // the pools and the pooled rows are the Metal window's
+    const bool slot_vmm = !ext && !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
                           ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
     const bool shared_idx = external_kv_pool && external_idx_pool && p.mode == 0 && ring_cells <= 0 &&
@@ -1251,7 +1255,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
         const uint64_t scale_bytes = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         if (g_kv_hybrid && ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer) n += scale_bytes + 32;
         else if (!g_kv_q4 && g_kv_int8) n += 2 * scale_bytes + 64;
-    } else if (!external_kv_pool && !(g_kv_elastic && p.mode == 0)) {   // the elastic/shared K/V's pools live externally
+    } else if (!ext && !external_kv_pool && !(g_kv_elastic && p.mode == 0)) {   // the elastic/shared K/V's pools live externally
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     }
@@ -1259,10 +1263,10 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    const bool e12_on = !shared_idx && e12_decode_state_enabled(p.pooled_rows, s.idx_dim, idx_vmm, ring_cells);
+    const bool e12_on = !ext && !shared_idx && e12_decode_state_enabled(p.pooled_rows, s.idx_dim, idx_vmm, ring_cells);
     const int e12_mode = strata::kernels::e12_decode::e12_decode_mode();
     const bool e12_host = e12_on && strata::kernels::e12_decode::e12_decode_host_fp32_for_session(g_e12_batch_slot_scope);
-    if (!idx_vmm && !shared_idx && !e12_host) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;  // pooled
+    if (!ext && !idx_vmm && !shared_idx && !e12_host) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;  // pooled
     if (e12_on) {
         const uint64_t row_b = (uint64_t) strata::kernels::e12_decode::e12_decode_shadow_row_bytes(e12_mode);
         n += (uint64_t) p.pooled_rows * row_b + 128;                           // idx_pooled_q8 (128B aligned)
@@ -1309,11 +1313,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_elastic = -1;
     const bool use_shared = (shared_arena != nullptr && p.mode == 0 && shared_layer_idx >= 0 &&
                              shared_layer_idx < shared_arena->n_qsa_layers);
-    const bool slot_vmm = !use_shared && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
+    const bool ext = kv_external(ring_cells) && !use_shared;
+    const bool slot_vmm = !ext && !use_shared && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
                           ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
     float* idx_vmm_ptr = nullptr;
-    if (use_shared) {
+    if (ext) {   // the Metal window's pools, bound to the state later (window.cpp bind_qsa); nothing reads them before
+        st.k_q = nullptr; st.v_q = nullptr; st.k_scale = nullptr; st.v_scale = nullptr;
+        st.k_pool = nullptr; st.v_pool = nullptr; st.k_q4 = nullptr; st.v_q4 = nullptr;
+    } else if (use_shared) {
         const SharedKvLayer& ly = shared_arena->layers[(size_t) shared_layer_idx];
         st.k_pool = ly.k_pool; st.v_pool = ly.v_pool;
         st.k_q = ly.k_q; st.v_q = ly.v_q; st.k_scale = ly.k_scale; st.v_scale = ly.v_scale;
@@ -1463,14 +1471,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.idx_tail = c.hot<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-    st.idx_pooled_rows = p.pooled_rows;
+    st.idx_pooled_rows = ext ? 0 : p.pooled_rows;
     st.idx_pooled_q8 = nullptr;
     st.idx_pooled_q8_meta = nullptr;
     st.idx_pooled_host_cpu = nullptr;
     st.idx_pooled_shared = false;
     const bool shared_idx = use_shared && shared_arena->idx_pooled_enabled && ring_cells <= 0 &&
                             p.pooled_rows > 2 && !idx_vmm;
-    const bool e12_want = e12_decode_state_enabled(p.pooled_rows, s.idx_dim, idx_vmm, ring_cells);
+    const bool e12_want = !ext && e12_decode_state_enabled(p.pooled_rows, s.idx_dim, idx_vmm, ring_cells);
     if (shared_idx && e12_want) {
         static bool logged_excl = false;
         if (!logged_excl) {
@@ -1482,7 +1490,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const bool e12_on = !shared_idx && e12_want;
     const int e12_mode = strata::kernels::e12_decode::e12_decode_mode();
     const bool e12_host = e12_on && strata::kernels::e12_decode::e12_decode_host_fp32_for_session(g_e12_batch_slot_scope);
-    if (shared_idx) {
+    if (ext) {   // (bound with the pools)
+        st.idx_pooled = nullptr;
+        st.idx_pooled_allocation = nullptr;
+        st.idx_pooled_allocation_bytes = 0;
+    } else if (shared_idx) {
         st.idx_pooled = shared_arena->layer_idx_pooled_ptr(shared_layer_idx);
         if (st.idx_pooled == nullptr) return 0;
         st.idx_pooled_shared = true;
@@ -1685,6 +1697,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    if (g_kv_external && !st.shared_kv && st.k_q == nullptr && st.k_pool == nullptr && st.k_q4 == nullptr) return;   // an external state not bound yet
     const QsaShapes s = qsa_shapes(g);
     const size_t e12_row_b = strata::kernels::e12_decode::e12_decode_shadow_row_bytes(
         strata::kernels::e12_decode::e12_decode_mode());

@@ -381,6 +381,9 @@ int64_t qsa_kv_host_shrink(int64_t cells);
 /// initializing the session; default off until gate G-C accepts it.
 memory::KvFormat qsa_storage_format();
 void qsa_set_kv_int8(bool enabled);
+/// The main layers' K/V pools and pooled indexer rows live outside the session (the Metal window keeps its own and binds the states
+/// to them): qsa_state_bytes / qsa_state_init carve neither.  The drafter's ring keeps its own.
+void qsa_set_kv_external(bool enabled);
 /// INT8 K/V through the Hadamard rotation (off by default: STRATA_KV_ROT=1)
 void qsa_set_kv_int8_rotate(bool enabled);
 bool qsa_kv_int8();

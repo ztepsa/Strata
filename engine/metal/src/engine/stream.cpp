@@ -49,7 +49,10 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
+    // 12 GiB beside the model were sized while a resident window kept the host code's device weight copies; it gives them back now
+    // (window.cpp resident_purge), so 8 GiB are enough (M1 Pro 32 GB, a 15.1 GB pack at 64K: 7.1 GiB free at its lowest, no swap)
+    const bool keep = std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1";
+    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, (keep ? 12.0 : 8.0) * (1ull << 30));
 }
 
 ExpertStream::~ExpertStream() {
