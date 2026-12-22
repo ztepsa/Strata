@@ -906,7 +906,12 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
-    struct MtpJoin { Window* w; ~MtpJoin() { w->mtp_wait(); w->pc_drain(); } } mtp_join{this};   // (every way out waits for the drafter's last rows)
+    struct MtpJoin { Window* w; ~MtpJoin() { w->mtp_wait(); w->pc_drain(); w->mtp_keep_from_ = 0; } } mtp_join{this};   // (every way out waits for the drafter's last rows)
+    // the drafter's prompt rows: its layer attends to the G_BUD cells up to its own (mtp_encode), so only the prompt's last draft window
+    // (and a group of margin) is read again.  M1 Pro, 63K-token prompt: ~0.32 s of drafter rows a 2K-row chunk.
+    // STRATA_METAL_MTP_PREFILL_ALL=1: every row (a later request that goes back to a prefix far before this prompt's end drafts from them)
+    static const bool mtp_all = std::getenv("STRATA_METAL_MTP_PREFILL_ALL") && std::string(std::getenv("STRATA_METAL_MTP_PREFILL_ALL")) == "1";
+    mtp_keep_from_ = mtp_all ? 0 : std::max<int64_t>(0, pos0 + n - G_BUD - 2 * MAXT);
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }

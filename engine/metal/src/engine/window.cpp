@@ -1036,6 +1036,7 @@ private:
     bool mtp_ovl_ = !(std::getenv("STRATA_METAL_MTP_OVERLAP") && std::string(std::getenv("STRATA_METAL_MTP_OVERLAP")) == "0");
     void* mtp_async_ = nullptr;
     void mtp_wait() { if (mtp_async_) { cx_->wait_async(mtp_async_); mtp_async_ = nullptr; } }
+    int64_t mtp_keep_from_ = 0;   // Window::prompt: the drafter's prompt rows before this cell are skipped (outside its last window)
     mtl::Buffer mpemb_;                    // the drafter's prompt embedding rows (mtp_prefill, one command buffer)
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)
@@ -4692,6 +4693,9 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     mtp_wait();   // (the previous chunk's rows share the cache, the scratch and the embedding rows)
+    constexpr int64_t kMtpChunk = 8;   // gr_read_m / gm() use the 1..8-token kernels
+    if (cell0 + n <= mtp_keep_from_) return true;   // the whole chunk is before the prompt's last draft window
+    const int64_t c0 = mtp_keep_from_ > cell0 ? (mtp_keep_from_ - cell0) / kMtpChunk * kMtpChunk : 0;
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -4702,8 +4706,7 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     membp_ = &mpemb_;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
-    constexpr int64_t kMtpChunk = 8;   // gr_read_m / gm() use the 1..8-token kernels
-    for (int64_t c = 0; c < n; c += kMtpChunk) {
+    for (int64_t c = c0; c < n; c += kMtpChunk) {
         const int k = (int) std::min<int64_t>(kMtpChunk, n - c);
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);
