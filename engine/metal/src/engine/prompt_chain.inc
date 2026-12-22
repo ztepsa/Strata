@@ -90,7 +90,19 @@ bool Window::pc_setup(int C) {
     b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 32; b.dn3[3] = 2;
     if (const char* e = std::getenv("STRATA_PROMPT_GU")) std::sscanf(e, "%d,%d,%d,%d", &b.gu3[0], &b.gu3[1], &b.gu3[2], &b.gu3[3]);
     if (const char* e = std::getenv("STRATA_PROMPT_DN")) std::sscanf(e, "%d,%d,%d,%d", &b.dn3[0], &b.dn3[1], &b.dn3[2], &b.dn3[3]);
-    if (!b.v3e) { b.gu3[0] = b.dn3[0] = PC_TM; }
+    if (!b.v3e) {
+        b.gu3[0] = b.dn3[0] = PC_TM;
+        // an M1 (Apple7), resident, whose experts are all i-quants: 32-row tiles, up to four of an expert a threadgroup with one weight
+        // decode (mm_gu2q / mm_down2q).  M1 Pro, GSQ-RCO, a layer's gate/up + down at the 64 rows an expert of a 2048-row chunk: IQ3_S
+        // 202 -> 74 ms (moe_mm_parity --bench).  STRATA_PROMPT_M1_TILES=0: the tiles of gu2_tile / dn2_tile
+        bool m1q = g_apple7 && !stream_ && !sx_on_ && !(std::getenv("STRATA_PROMPT_M1_TILES") && std::string(std::getenv("STRATA_PROMPT_M1_TILES")) == "0");
+        for (int l = 0; l < G_NL && m1q; ++l) {
+            const std::string bl = "blk." + std::to_string(l) + ".";
+            const int td = T(bl + "ffn_down_exps.weight").type;
+            m1q = iq_expert_type(T(bl + "ffn_gate_exps.weight").type) && iq_expert_type(T(bl + "ffn_up_exps.weight").type) && iq_expert_type(td) && td != ref::IQ1_M;
+        }
+        if (m1q) { b.m1q = true; b.gu3[0] = b.dn3[0] = 32; }
+    }
     b.tm = b.gu3[0];
     if (b.v3e) {   // STRATA_PROMPT_V6=MS (default 4, 0 = off): ragged tiles, groups of MS (2..4) 16-row subtiles of one expert share the weight decode
         // the ragged-tile kernels exist for some expert types only, and an all-Q2_0 gate/up file stays on v3: the rule is prompt_v6_types.h's (tested in tests/prompt_v6_types_test.cpp)
@@ -756,9 +768,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
         static const bool pc_v6m3_on = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
-        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && !m8_tail && (N % 64 == 0) && (NFF % 64 == 0) &&
+        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && !b.m1q && !m8_tail && (N % 64 == 0) && (NFF % 64 == 0) &&
                               gu6_m3_ok(eg.type) && dn6_m3_ok(ed.type);
-        const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
+        const MoeTile gu2 = b.m1q ? MoeTile{"_32_32_64_4", 32} : gu2_tile(eg.type), dn2 = b.m1q ? MoeTile{"_32_32_64_4", 32} : dn2_tile(ed.type);
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (use_v6m3 ? 4 : (b.v6 ? b.ms : b.tm)), (uint32_t) nblk,
                         (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, use_v6m3 ? 32 : (b.v6tg ? b.gu3[1] : gu2.tn))),
                         (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, use_v6m3 ? 64 : (b.v6tg ? b.dn3[1] : dn2.tn)))};
@@ -794,6 +806,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.m1q) {   // the i-quant grids from constant memory, no threadgroup table (IQ2_S 66.1 -> 54.4 ms, IQ3_S 56.1 -> 53.8); IQ1_M has none
+            const bool ct = eg.type != ref::IQ1_M;
+            const std::string fn = (ct ? "mm_gu2qc_" : "mm_gu2q_") + std::to_string(eg.type) + "_32_32_64_4";
+            gu.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn) : P_(b.lib, fn);
         } else if (b.v6tg) {
             const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
                                    std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
@@ -806,7 +822,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gu.p = P_(b.lib, fn, gu_constants, fn + (m8_tail ? "#m8" : "#p0"));
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
+        if (b.m1q) { gu.args.push_back(mtl::Arg::B(b.eoff)); gu.args.push_back(mtl::Arg::B(b.meta)); }
+        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : b.m1q ? 128 : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -818,6 +835,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.m1q) {   // IQ3_S / IQ2_S / IQ2_XS: constant grids and a K-128 step (IQ3_S 26.5 -> 24.9 ms); IQ3_XXS / IQ2_XXS gain nothing from it
+            const bool ct = ed.type == ref::IQ3_S || ed.type == ref::IQ2_S || ed.type == ref::IQ2_XS;
+            const std::string fn = (ct ? "mm_down2qc_" : "mm_down2q_") + std::to_string(ed.type) + (ct ? "_32_32_128_4" : "_32_32_64_4");
+            dn.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn) : P_(b.lib, fn);
         } else if (b.v6tg) {
             const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
                                    std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
@@ -829,7 +850,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             dn.p = m8_tail ? P_(b.lib, fn, tail_constants, fn + "#m8") : P_(b.lib, fn);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
+        if (b.m1q) { dn.args.push_back(mtl::Arg::B(b.eoff)); dn.args.push_back(mtl::Arg::B(b.meta)); }
+        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : b.m1q ? 128 : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
@@ -1319,9 +1341,9 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256);
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         static const bool pc_v6m3_on = !(std::getenv("STRATA_METAL_PG_V6") && std::string(std::getenv("STRATA_METAL_PG_V6")) == "0");
-        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && (N % 64 == 0) && (NFF % 64 == 0) &&
+        const bool use_v6m3 = pc_v6m3_on && !b.v3e && !b.v6tg && !b.m1q && (N % 64 == 0) && (NFF % 64 == 0) &&
                               gu6_m3_ok(eg.type) && dn6_m3_ok(ed.type);
-        const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
+        const MoeTile gu2 = b.m1q ? MoeTile{"_32_32_64_4", 32} : gu2_tile(eg.type), dn2 = b.m1q ? MoeTile{"_32_32_64_4", 32} : dn2_tile(ed.type);
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (use_v6m3 ? 4 : (b.v6 ? b.ms : b.tm)), (uint32_t) nblk,
                         (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, use_v6m3 ? 32 : (b.v6tg ? b.gu3[1] : gu2.tn))),
                         (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, use_v6m3 ? 64 : (b.v6tg ? b.dn3[1] : dn2.tn)))};
@@ -1355,6 +1377,10 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.m1q) {   // (as pc_chunk: the plan's tiles are 32 rows)
+            const bool ct = eg.type != ref::IQ1_M;
+            const std::string fn = (ct ? "mm_gu2qc_" : "mm_gu2q_") + std::to_string(eg.type) + "_32_32_64_4";
+            gu.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn) : P_(b.lib, fn);
         } else if (b.v6tg) {
             const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
                                    std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
@@ -1367,7 +1393,8 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
+        if (b.m1q) { gu.args.push_back(mtl::Arg::B(b.eoff)); gu.args.push_back(mtl::Arg::B(b.meta)); }
+        gu.tg[0] = b.v7gu ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.gu3[3] : b.m1q ? 128 : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -1379,6 +1406,10 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.m1q) {
+            const bool ct = ed.type == ref::IQ3_S || ed.type == ref::IQ2_S || ed.type == ref::IQ2_XS;
+            const std::string fn = (ct ? "mm_down2qc_" : "mm_down2q_") + std::to_string(ed.type) + (ct ? "_32_32_128_4" : "_32_32_64_4");
+            dn.p = ct ? P_(b.lib, fn, mtl::Constants().b(23, true), fn) : P_(b.lib, fn);
         } else if (b.v6tg) {
             const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
                                    std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
@@ -1389,7 +1420,8 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
+        if (b.m1q) { dn.args.push_back(mtl::Arg::B(b.eoff)); dn.args.push_back(mtl::Arg::B(b.meta)); }
+        dn.tg[0] = b.v7dn ? 32 * b.ms : use_v6m3 ? 128 : (b.v3e || b.v6tg) ? 32 * b.dn3[3] : b.m1q ? 128 : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
