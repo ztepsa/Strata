@@ -6071,10 +6071,17 @@ int main(int argc, char** argv) {
         ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
 #if defined(STRATA_GPU_METAL)
-        ld.metal_build = !strata::core::kqp_metal_enabled();
+        ld.metal_build = true;   // the 12-token default is the 8-row builds', and a Metal window holds no more rows than the build's
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
+#if defined(STRATA_GPU_METAL)
+    if (o.lookup_max_t > strata::kernels::kWindowMaxT) {   // "metal window: window size out of range" ended the engine on the first request
+        std::fprintf(stderr, "strata generate: --lookup-max-t %d is clamped to %d, the rows of this build's Metal window (-DSTRATA_WINDOW_MAX_T)\n",
+                     o.lookup_max_t, strata::kernels::kWindowMaxT);
+        o.lookup_max_t = strata::kernels::kWindowMaxT;
+    }
+#endif
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
     // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
