@@ -768,9 +768,9 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
-    if (fmt<F>::TAB > 1) {
-        load_tab<F>(tab, tid, SG * 32);
+    threadgroup uint tab[Tab16<F>::N];   // the fp16 decoders' table (units.metal Tab16: IQ3 grids as halves)
+    if (Tab16<F>::N > 1) {
+        Tab16<F>::load(tab, tid, SG * 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int g = int(tg.y);
@@ -825,9 +825,9 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
-    if (fmt<F>::TAB > 1) {
-        load_tab<F>(tab, tid, SG * 32);
+    threadgroup uint tab[Tab16<F>::N];   // the fp16 decoders' table (units.metal Tab16: IQ3 grids as halves)
+    if (Tab16<F>::N > 1) {
+        Tab16<F>::load(tab, tid, SG * 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int g = int(tg.y);
