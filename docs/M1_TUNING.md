@@ -17,6 +17,7 @@ M1 Pro, the uncensored IQ3_XXS file, 64K context, `--spec 2`, greedy (2026-12-22
 | 12K prompt, tok/s | 453 | 455 | |
 | decode after it, tok/s | 52.6 | 53.1 | |
 | 5 codes in a 12K prompt | 5/5 | 5/5 | 0/5 reported past 2,051 tokens (#10834) |
+| upstream 0.2.38 as it is (streamed from the SSD), tok/s | | | 22.4-22.8; resident 25.9-26.4; + `STRATA_METAL_F16=1` 38; + the 8-lane tiles 41.5; + `CTAB=0` 42 |
 | 4 requests at once, tok/s each | 16.0-17.3 | 15.9-17.3 | |
 | engine's footprint, GiB | 9.5 | 7.5 | 8.5 with `STRATA_KQP_METAL=1` |
 
@@ -30,14 +31,11 @@ The greedy answers are byte-identical to "before", alone and four at once.
 2. The 12-token lookup window became the default on Metal with `STRATA_KQP_METAL`, but the default build holds 8 rows
    (`STRATA_WINDOW_MAX_T`): the engine ended on the first request with "window size out of range". Metal keeps lookup windows off by
    default, and `--lookup-max-t` is clamped to the build's rows.
-3. The core carved K/V pools and pooled rows at `--max-context` for every session, and nothing reads them: the window keeps its own and
-   binds the sessions to them. `qsa_set_kv_external` carves neither (~22 KB a token and sequence; 64K: 1.3 GiB).
-   `STRATA_METAL_CORE_KV=1` carves them. The batch slots' states are bound too, so a parked slot saves its real K/V.
-4. The drafter's prompt rows only for the prompt's last draft window (its layer attends to 2,051 cells).
+3. The drafter's prompt rows only for the prompt's last draft window (its layer attends to 2,051 cells).
    `STRATA_METAL_MTP_PREFILL_ALL=1`: every row.
-5. The fp16 IQ3_S / IQ3_XXS decoders read a grid row from a table of halves (`Tab16`, units.metal): two table reads and two XORs, the
+4. The fp16 IQ3_S / IQ3_XXS decoders read a grid row from a table of halves (`Tab16`, units.metal): two table reads and two XORs, the
    same bits. IQ3_S gate/up 2.32 -> 2.04 ms, down 1.44 -> 1.35 ms a 2-token window.
-6. A model stays resident with 8 GiB beside it (was 12, sized before the give-back).
+5. A model stays resident with 8 GiB beside it (was 12, sized before the give-back).
 
 **M1 only, decode** (GPU ms of a 2-token window; 46.0 before any of it)
 
