@@ -1044,6 +1044,13 @@ bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const Q
 // leaving [prefix_cells, long_tokens) of the live long conversation completely untouched in-place.
 bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, int64_t prefix_cells,
                                       void* stream, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    // The running state is the decode window's (session_zero): the buffers below are not read there, so the long chat's recurrences would
+    // stay and shape the side request's answer, and its K/V is not this runtime's to fill.  No cell past a request's end is ever read.
+    (void) prefix_cells; (void) error;
+    session_zero(s, g, nullptr, stream);
+    return true;
+#endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s)) {
         const size_t gdn_b = (size_t) s.gdn_alloc *
